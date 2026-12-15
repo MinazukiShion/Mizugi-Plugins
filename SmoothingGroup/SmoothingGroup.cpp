@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.10
+//   SmoothingGroup for Metasequoia  v3.11
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -37,6 +37,11 @@ HINSTANCE g_hInstance;
 
 #define SG_PRODUCT 0x53473031
 #define SG_PLUGIN  0x7C49A2E1
+#ifdef SG_AUTOTEST
+// Distinct plugin ID so the test build can load next to the installed plugin.
+#undef SG_PLUGIN
+#define SG_PLUGIN 0x7C49A2F1
+#endif
 #define SG_UDATA_NAME "sgmask"
 #define SG_EDGE_STATE_NAME "edge_state"
 #define SG_E2_MASK_MARKER "sg_e2_mask_present"
@@ -624,7 +629,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.10";
+	return "Smoothing Group v3.11";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -662,11 +667,11 @@ BOOL SmoothingGroupPlugin::Activate(MQDocument doc, BOOL flag)
 	m_RouteFace = -1;
 	m_BrushActive = false;
 	ClearBrushCache();
-	m_PreviewDirty = false;
-	m_PreviewAllObjects = false;
-	m_PreviewObjectUID = 0;
 	m_KnownObjectUIDs.clear();
 	if (flag){
+		m_PreviewDirty = false;
+		m_PreviewAllObjects = false;
+		m_PreviewObjectUID = 0;
 		m_Doc = doc;
 		EnsureUserData(doc);
 		delete m_Window;
@@ -691,16 +696,11 @@ BOOL SmoothingGroupPlugin::Activate(MQDocument doc, BOOL flag)
 			RedrawAllScene();
 		}
 	}else{
-		// Leaving the tool: hand the document back with the normals it had
-		// before the preview. Native tools such as the Rotate command then
-		// work on native normals instead of stale fixed preview normals.
-		bool previousInternalEdit = m_InternalEdit;
-		m_InternalEdit = true;
-		RestorePreviewNormals(doc != NULL ? doc : m_Doc, false);
-		m_InternalEdit = previousInternalEdit;
-		m_PreviewDirty = false;
-		m_PreviewAllObjects = false;
-		m_PreviewObjectUID = 0;
+		// Keeping the preview applied while other tools are active is the
+		// point here: the SG look must survive Rotate. OnObjectModified and
+		// OnDraw still arrive while this command is inactive, so the preview
+		// is refreshed after the edit. It is restored only by the "native
+		// normals" button, save, exit or a new document.
 		m_SelectOperation.Clear();
 		m_DragObject = m_DragFace = -1;
 		// 宿主在停用时可能销毁 OptionPanel 子窗口，必须置空防野指针
@@ -768,10 +768,10 @@ void SmoothingGroupPlugin::OnObjectSelected(MQDocument doc)
 
 void SmoothingGroupPlugin::MarkPreviewDirty(MQDocument doc, bool wholeScene)
 {
-	// While another tool is active the preview is not displayed (it is
-	// restored on deactivate and re-created on the next activation), so there
-	// is nothing to refresh here.
-	if (doc == NULL || m_InternalEdit || !m_Active) return;
+	// The preview stays applied while other tools are used (e.g. the native
+	// Rotate command), so edits must refresh it even when this plugin is not
+	// the active command.
+	if (doc == NULL || m_InternalEdit) return;
 	m_Doc = doc;
 	m_SelDirty = true;
 	UINT objectUID = 0;
@@ -827,6 +827,9 @@ void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 
 void SmoothingGroupPlugin::OnObjectModified(MQDocument doc)
 {
+#ifdef SG_AUTOTEST
+	SGLog("AUTOTEST OnObjectModified active=%d mode=%d", m_Active ? 1 : 0, m_PreviewMode);
+#endif
 	// A transform can move child objects too, so refresh the whole preview.
 	MarkPreviewDirty(doc, true);
 }
@@ -847,12 +850,18 @@ void SmoothingGroupPlugin::OnUpdateObjectList(MQDocument doc)
 
 BOOL SmoothingGroupPlugin::OnUndo(MQDocument doc, int)
 {
+#ifdef SG_AUTOTEST
+	SGLog("AUTOTEST OnUndo active=%d", m_Active ? 1 : 0);
+#endif
 	MarkPreviewDirty(doc, true);
 	return FALSE;
 }
 
 BOOL SmoothingGroupPlugin::OnRedo(MQDocument doc, int)
 {
+#ifdef SG_AUTOTEST
+	SGLog("AUTOTEST OnRedo active=%d", m_Active ? 1 : 0);
+#endif
 	MarkPreviewDirty(doc, true);
 	return FALSE;
 }
@@ -1421,8 +1430,10 @@ void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDe
 	wchar_t buf[128];
 
 	if (mode == SG_NORMAL_BUILTIN){
-		// 恢复进入预览前的法线；没有预览快照时退回“清除所有固定法线”。
-		RestorePreviewNormals(doc, true);
+		// 原生自动法线：清除所有固定法线（含隐藏/锁定对象）。
+		m_PreviewSnapshot.clear();
+		for (int oi = 0; oi < numObj; ++oi)
+			ClearFixedNormalsForObject(doc->GetObject(oi));
 		SGLog("CreasePreview native took %u ms", GetTickCount() - t0);
 		swprintf(buf, 128, L"法线预览：%s", names[mode]);
 		SetStatusString(buf);
@@ -1899,6 +1910,20 @@ BOOL SmoothingGroupPlugin::OnMouseMove(MQDocument doc, MQScene scene, MOUSE_BUTT
 	return FALSE;
 }
 
+static bool DocumentHasFixedNormals(MQDocument doc)
+{
+	if (doc == NULL) return false;
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL || obj->GetFaceCount() <= 0) continue;
+		if (obj->GetFacePointCount(0) <= 0) continue;
+		BYTE flag = 0; MQPoint normal(0, 0, 0);
+		obj->GetFaceVertexNormal(0, 0, flag, normal);
+		if (flag == MQOBJECT_NORMAL_FIX) return true;
+	}
+	return false;
+}
+
 #ifdef SG_AUTOTEST
 void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
 {
@@ -1909,6 +1934,29 @@ void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
 		step = 1;
 		SGLog("AUTOTEST begin mode=%s", mode);
 		Activate(doc, TRUE);
+		if (std::strcmp(mode, "native") == 0){
+			m_PreviewMode = SG_NORMAL_BUILTIN;
+			CreasePreview(doc, SG_NORMAL_BUILTIN, m_Angle, nullptr, true);
+			SGLog("AUTOTEST native clear done");
+			return;
+		}
+		if (std::strcmp(mode, "auto") == 0){
+			// Leave m_PreviewMode at -1: OnDraw auto-adopts the preview from
+			// the document's SG masks + fixed normals.
+			SGLog("AUTOTEST auto: waiting for auto-adopt");
+			return;
+		}
+		if (std::strcmp(mode, "userflow") == 0){
+			m_PreviewMode = SG_NORMAL_BUILTIN;
+			CreasePreview(doc, SG_NORMAL_BUILTIN, m_Angle, nullptr, false);
+			SGLog("AUTOTEST userflow native cleared");
+			m_PreviewMode = SG_NORMAL_SG;
+			m_PreviewDirty = true;
+			m_PreviewAllObjects = true;
+			m_PreviewObjectUID = 0;
+			RedrawAllScene();
+			return;
+		}
 		m_PreviewMode = SG_NORMAL_SG;
 		m_PreviewDirty = true;
 		m_PreviewAllObjects = true;
@@ -1918,7 +1966,11 @@ void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
 	}
 	if (step == 1 && !m_PreviewDirty && !m_PreviewSnapshot.empty()){
 		SGLog("AUTOTEST preview applied, snapshot objects=%u", (unsigned)m_PreviewSnapshot.size());
-		if (std::strcmp(mode, "restore") == 0 || std::strcmp(mode, "reapply") == 0){
+		if (std::strcmp(mode, "persist") == 0){
+			step = 2;
+			SGLog("AUTOTEST persist: deactivate, preview must stay applied");
+			Activate(doc, FALSE);
+		}else if (std::strcmp(mode, "restore") == 0 || std::strcmp(mode, "reapply") == 0 || std::strcmp(mode, "userflow") == 0){
 			step = 2;
 			SGLog("AUTOTEST deactivate");
 			Activate(doc, FALSE);
@@ -1960,7 +2012,27 @@ void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int 
 {
 #ifdef SG_AUTOTEST
 	AutoTestHook(doc);
+	{
+		static int inactiveDraws = 0;
+		if (!m_Active && inactiveDraws < 3){
+			++inactiveDraws;
+			SGLog("AUTOTEST OnDraw while inactive count=%d", inactiveDraws);
+		}
+	}
 #endif
+	// Auto-adopt: a document that has SG masks and saved fixed normals gets
+	// the SG preview applied when it is opened, so rotating it keeps the SG
+	// look instead of leaving stale fixed normals behind. Pressing
+	// "native normals" switches to auto normals; it is not re-adopted.
+	if (m_PreviewMode == -1 && doc != NULL &&
+		doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME) > 0 &&
+		DocumentHasFixedNormals(doc)){
+		m_PreviewMode = SG_NORMAL_SG;
+		m_PreviewDirty = true;
+		m_PreviewAllObjects = true;
+		m_PreviewObjectUID = 0;
+		SGLog("auto-adopt SG preview (document has SG masks + fixed normals)");
+	}
 	FlushPreview(doc);
 	if (m_SelDirty){
 		m_SelDirty = false;
@@ -2174,21 +2246,10 @@ void SmoothingGroupPlugin::GroupByCrease(MQDocument doc)
 
 void SmoothingGroupPlugin::OnSaveDocument(MQDocument doc, const char *filename, SAVE_DOCUMENT_PARAM& param)
 {
-	(void)filename; (void)param;
-	if (doc == NULL || m_PreviewSnapshot.empty()) return;
-	// The preview is view state, not document data: save native / authored
-	// normals, then put the preview back so the in-memory document keeps its
-	// appearance after the save.
-	bool previousInternalEdit = m_InternalEdit;
-	m_InternalEdit = true;
-	RestorePreviewNormals(doc, false);
-	m_InternalEdit = previousInternalEdit;
-	if (m_Active && m_PreviewMode > SG_NORMAL_BUILTIN){
-		m_PreviewDirty = true;
-		m_PreviewAllObjects = true;
-		m_PreviewObjectUID = 0;
-		RedrawAllScene();
-	}
+	(void)doc; (void)filename; (void)param;
+	// The SG preview normals are the object's current normals. They are saved
+	// as-is; on the next open the preview is re-adopted and rebuilt from the
+	// SG masks (see OnDraw), so the saved appearance keeps matching the groups.
 }
 
 //---------------------------------------------------------------------------
