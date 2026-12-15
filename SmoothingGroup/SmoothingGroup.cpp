@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.9
+//   SmoothingGroup for Metasequoia  v3.10
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -74,6 +76,7 @@ public:
 	virtual BOOL IsActivated(MQDocument) { return m_Active ? TRUE : FALSE; }
 
 	virtual void OnNewDocument(MQDocument doc, const char *filename, NEW_DOCUMENT_PARAM& param);
+	virtual void OnSaveDocument(MQDocument doc, const char *filename, SAVE_DOCUMENT_PARAM& param);
 	virtual void OnEndDocument(MQDocument doc);
 	virtual void OnObjectSelected(MQDocument doc);
 	virtual void OnObjectModified(MQDocument doc);
@@ -124,6 +127,27 @@ public:
 	void ResetColorState();
 	void MarkPreviewDirty(MQDocument doc, bool wholeScene);
 	void FlushPreview(MQDocument doc);
+
+	// The normal preview writes MQOBJECT_NORMAL_FIX into the document. Keep a
+	// snapshot of the pre-preview per-corner state so leaving the preview
+	// (deactivate / exit / "native normals") restores exactly what was there
+	// before, including authored fixed normals.
+	struct PreviewObjectNormals {
+		int faceCount = 0;
+		std::vector<unsigned char> flags;
+		std::vector<MQPoint> normals;
+	};
+	void CapturePreviewObject(MQObject obj);
+	void ClearFixedNormalsForObject(MQObject obj);
+	bool RestorePreviewNormals(MQDocument doc, bool clearAllWhenNoSnapshot);
+	std::map<UINT, PreviewObjectNormals> m_PreviewSnapshot;
+
+#ifdef SG_AUTOTEST
+	// Build-time test hook (never compiled into the release DLL): drives the
+	// preview lifecycle so the probe can verify snapshot/restore without UI clicks.
+	void AutoTestHook(MQDocument doc);
+#endif
+
 	int m_UserDataID;
 	MQDocument m_UserDataDoc = NULL;
 	float m_Angle;
@@ -600,7 +624,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.9";
+	return "Smoothing Group v3.10";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -617,6 +641,14 @@ void SmoothingGroupPlugin::Exit()
 {
 	m_Active = false;
 	ClearBrushCache();
+	// If a preview is still applied when the application exits, restore the
+	// original normals so no preview state is left in the in-memory document.
+	{
+		bool previousInternalEdit = m_InternalEdit;
+		m_InternalEdit = true;
+		RestorePreviewNormals(m_Doc, false);
+		m_InternalEdit = previousInternalEdit;
+	}
 	ResetColorState();
 	delete m_Window;
 	m_Window = NULL;
@@ -649,7 +681,26 @@ BOOL SmoothingGroupPlugin::Activate(MQDocument doc, BOOL flag)
 		ApplyLayoutToOptionPanel();
 		SetStatusString(L"左键单选｜Shift追加｜Ctrl移除｜空白拖出矩形/套索｜右键旋转");
 		RefreshGroupList();
+		// Re-create the preview that was active before switching to another
+		// tool. Deferred to OnDraw so the write does not belong to an undoable
+		// event procedure.
+		if (m_PreviewMode > SG_NORMAL_BUILTIN && doc != NULL){
+			m_PreviewDirty = true;
+			m_PreviewAllObjects = true;
+			m_PreviewObjectUID = 0;
+			RedrawAllScene();
+		}
 	}else{
+		// Leaving the tool: hand the document back with the normals it had
+		// before the preview. Native tools such as the Rotate command then
+		// work on native normals instead of stale fixed preview normals.
+		bool previousInternalEdit = m_InternalEdit;
+		m_InternalEdit = true;
+		RestorePreviewNormals(doc != NULL ? doc : m_Doc, false);
+		m_InternalEdit = previousInternalEdit;
+		m_PreviewDirty = false;
+		m_PreviewAllObjects = false;
+		m_PreviewObjectUID = 0;
 		m_SelectOperation.Clear();
 		m_DragObject = m_DragFace = -1;
 		// 宿主在停用时可能销毁 OptionPanel 子窗口，必须置空防野指针
@@ -717,7 +768,10 @@ void SmoothingGroupPlugin::OnObjectSelected(MQDocument doc)
 
 void SmoothingGroupPlugin::MarkPreviewDirty(MQDocument doc, bool wholeScene)
 {
-	if (doc == NULL || m_InternalEdit) return;
+	// While another tool is active the preview is not displayed (it is
+	// restored on deactivate and re-created on the next activation), so there
+	// is nothing to refresh here.
+	if (doc == NULL || m_InternalEdit || !m_Active) return;
 	m_Doc = doc;
 	m_SelDirty = true;
 	UINT objectUID = 0;
@@ -735,12 +789,13 @@ void SmoothingGroupPlugin::MarkPreviewDirty(MQDocument doc, bool wholeScene)
 	m_PreviewDirty = true;
 	m_PreviewModifiedTick = GetTickCount();
 	ClearBrushCache();
+	// FlushPreview() runs from OnDraw and no longer has the old 60 ms gate, so
+	// the first redraw after this edit always refreshes the preview.
 }
 
 void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 {
 	if (doc == NULL || !m_PreviewDirty || m_InternalEdit) return;
-	if (GetTickCount() - m_PreviewModifiedTick < 60) return;
 
 	std::vector<char> onlyObjs;
 	const std::vector<char> *filter = NULL;
@@ -772,7 +827,8 @@ void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 
 void SmoothingGroupPlugin::OnObjectModified(MQDocument doc)
 {
-	MarkPreviewDirty(doc, false);
+	// A transform can move child objects too, so refresh the whole preview.
+	MarkPreviewDirty(doc, true);
 }
 
 void SmoothingGroupPlugin::OnUpdateObjectList(MQDocument doc)
@@ -1253,36 +1309,140 @@ void SmoothingGroupPlugin::Colorize(MQDocument doc, bool enable, const std::vect
 
 //---------------------------------------------------------------------------
 // crease preview (native-smoothing compatible)
+//
+// Preview normals are stored as MQOBJECT_NORMAL_FIX on the object itself, so
+// they replace the native normals. A native Rotate (or any edit that rewrites
+// vertices without recomputing fixed normals) therefore leaves them pointing
+// the old way. Two rules keep this safe:
+//   1. snapshot the per-corner state before the first preview overwrite and
+//      restore it when the preview ends (deactivate / exit / native mode);
+//   2. never leave a preview snapshot behind while another tool is active.
 //---------------------------------------------------------------------------
+void SmoothingGroupPlugin::CapturePreviewObject(MQObject obj)
+{
+	if (obj == NULL) return;
+	UINT objectUID = obj->GetUniqueID();
+	if (m_PreviewSnapshot.find(objectUID) != m_PreviewSnapshot.end()) return;
+	PreviewObjectNormals snap;
+	int nf = obj->GetFaceCount();
+	snap.faceCount = nf;
+	for (int fi = 0; fi < nf; ++fi){
+		int n = obj->GetFacePointCount(fi);
+		for (int ci = 0; ci < n; ++ci){
+			BYTE flag = 0; MQPoint normal(0, 0, 0);
+			obj->GetFaceVertexNormal(fi, ci, flag, normal);
+			snap.flags.push_back((unsigned char)flag);
+			snap.normals.push_back(normal);
+		}
+	}
+	m_PreviewSnapshot[objectUID] = snap;
+}
+
+void SmoothingGroupPlugin::ClearFixedNormalsForObject(MQObject obj)
+{
+	if (obj == NULL) return;
+	MQPoint zero(0, 0, 0);
+	bool changed = false;
+	int nf = obj->GetFaceCount();
+	for (int fi = 0; fi < nf; ++fi){
+		int n = obj->GetFacePointCount(fi);
+		for (int ci = 0; ci < n; ++ci){
+			BYTE flag = 0; MQPoint normal(0, 0, 0);
+			obj->GetFaceVertexNormal(fi, ci, flag, normal);
+			if (flag == MQOBJECT_NORMAL_FIX){
+				obj->SetFaceVertexNormal(fi, ci, MQOBJECT_NORMAL_NONE, zero);
+				changed = true;
+			}
+		}
+	}
+	if (changed) obj->UpdateNormal();
+}
+
+bool SmoothingGroupPlugin::RestorePreviewNormals(MQDocument doc, bool clearAllWhenNoSnapshot)
+{
+	if (doc == NULL){
+		m_PreviewSnapshot.clear();
+		return false;
+	}
+	bool changed = false;
+	if (m_PreviewSnapshot.empty()){
+		// No preview snapshot: "native normals" means clear fixed normals on
+		// every object, including hidden and locked ones.
+		if (clearAllWhenNoSnapshot){
+			for (int oi = 0; oi < doc->GetObjectCount(); ++oi)
+				ClearFixedNormalsForObject(doc->GetObject(oi));
+			changed = true;
+		}
+		return changed;
+	}
+	MQPoint zero(0, 0, 0);
+	for (std::map<UINT, PreviewObjectNormals>::iterator it = m_PreviewSnapshot.begin(); it != m_PreviewSnapshot.end(); ++it){
+		MQObject obj = NULL;
+		for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+			MQObject candidate = doc->GetObject(oi);
+			if (candidate != NULL && candidate->GetUniqueID() == it->first){ obj = candidate; break; }
+		}
+		if (obj == NULL) continue;
+		const PreviewObjectNormals &snap = it->second;
+		int nf = obj->GetFaceCount();
+		size_t total = 0;
+		for (int fi = 0; fi < nf; ++fi) total += (size_t)obj->GetFacePointCount(fi);
+		if (nf != snap.faceCount || total != snap.flags.size()){
+			// Topology changed while the preview was active: fall back to
+			// auto normals rather than writing a mismatched snapshot.
+			ClearFixedNormalsForObject(obj);
+			continue;
+		}
+		size_t idx = 0;
+		for (int fi = 0; fi < nf; ++fi){
+			int n = obj->GetFacePointCount(fi);
+			for (int ci = 0; ci < n; ++ci, ++idx){
+				if (snap.flags[idx] == MQOBJECT_NORMAL_FIX)
+					obj->SetFaceVertexNormal(fi, ci, MQOBJECT_NORMAL_FIX, snap.normals[idx]);
+				else
+					obj->SetFaceVertexNormal(fi, ci, MQOBJECT_NORMAL_NONE, zero);
+			}
+		}
+		obj->UpdateNormal();
+		changed = true;
+	}
+	m_PreviewSnapshot.clear();
+	return changed;
+}
+
 void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs, bool redraw)
 {
 	DWORD t0 = GetTickCount();
 	bool previousInternalEdit = m_InternalEdit;
 	m_InternalEdit = true;
 	int uid = EnsureUserData(doc);
+	int numObj = doc->GetObjectCount();
+	static const wchar_t *names[] = {L"自带法线（原生自动）", L"平滑组（显式折痕优先）", L"组合（显式折痕优先）", L"显式边（无数据用 SG）"};
+	wchar_t buf[128];
+
+	if (mode == SG_NORMAL_BUILTIN){
+		// 恢复进入预览前的法线；没有预览快照时退回“清除所有固定法线”。
+		RestorePreviewNormals(doc, true);
+		SGLog("CreasePreview native took %u ms", GetTickCount() - t0);
+		swprintf(buf, 128, L"法线预览：%s", names[mode]);
+		SetStatusString(buf);
+		m_InternalEdit = previousInternalEdit;
+		if (redraw) RedrawAllScene();
+		return;
+	}
+
 	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
 	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
-	int numObj = doc->GetObjectCount();
 	for (int oi = 0; oi < numObj; oi++){
 		if (onlyObjs && (oi >= (int)onlyObjs->size() || !(*onlyObjs)[oi])) continue;
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL || !obj->GetVisible() || obj->GetLocking()) continue;
+		// Snapshot the pre-preview normals before the first overwrite of this object.
+		CapturePreviewObject(obj);
 		ObjInfo info;
 		AnalyzeObject(obj, uid, info, edgeUid);
 		int nf = (int)info.fverts.size();
 		if (nf == 0) continue;
-
-		if (mode == SG_NORMAL_BUILTIN){
-			// 清除全部自定义法线，恢复水杉原生自动平滑（不冻结）
-			MQPoint zero(0, 0, 0);
-			for (int fi = 0; fi < nf; fi++){
-				int nv = (int)info.fverts[fi].size();
-				for (int i = 0; i < nv; i++)
-					obj->SetFaceVertexNormal(fi, i, MQOBJECT_NORMAL_NONE, zero);
-			}
-			obj->UpdateNormal();
-			continue;
-		}
 
 		// SG/BOTH：写固定法线做组效果预览
 		std::vector<MQPoint> cornerNormals = ComputeCornerNormals(info, mode, cosT);
@@ -1295,8 +1455,6 @@ void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDe
 		obj->UpdateNormal();  // 通知渲染器法线已变（否则 GPU 缓存不更新）
 	}
 	SGLog("CreasePreview took %u ms", GetTickCount() - t0);
-	static const wchar_t *names[] = {L"自带法线（原生自动）", L"平滑组（显式折痕优先）", L"组合（显式折痕优先）", L"显式边（无数据用 SG）"};
-	wchar_t buf[128];
 	swprintf(buf, 128, L"法线预览：%s", names[mode]);
 	SetStatusString(buf);
 	m_InternalEdit = previousInternalEdit;
@@ -1741,8 +1899,68 @@ BOOL SmoothingGroupPlugin::OnMouseMove(MQDocument doc, MQScene scene, MOUSE_BUTT
 	return FALSE;
 }
 
+#ifdef SG_AUTOTEST
+void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
+{
+	const char *mode = std::getenv("SG_AUTOTEST");
+	if (mode == NULL || doc == NULL || doc->GetObjectCount() <= 0) return;
+	static int step = 0;
+	if (step == 0){
+		step = 1;
+		SGLog("AUTOTEST begin mode=%s", mode);
+		Activate(doc, TRUE);
+		m_PreviewMode = SG_NORMAL_SG;
+		m_PreviewDirty = true;
+		m_PreviewAllObjects = true;
+		m_PreviewObjectUID = 0;
+		RedrawAllScene();
+		return;
+	}
+	if (step == 1 && !m_PreviewDirty && !m_PreviewSnapshot.empty()){
+		SGLog("AUTOTEST preview applied, snapshot objects=%u", (unsigned)m_PreviewSnapshot.size());
+		if (std::strcmp(mode, "restore") == 0 || std::strcmp(mode, "reapply") == 0){
+			step = 2;
+			SGLog("AUTOTEST deactivate");
+			Activate(doc, FALSE);
+			if (std::strcmp(mode, "reapply") == 0){
+				step = 3;
+				SGLog("AUTOTEST reactivate");
+				Activate(doc, TRUE);
+			}
+		}else if (std::strcmp(mode, "save") == 0){
+			step = 3;
+			SGLog("AUTOTEST save");
+			SAVE_DOCUMENT_PARAM param;
+			OnSaveDocument(doc, "autotest", param);
+		}else if (std::strcmp(mode, "data") == 0){
+			step = 2;
+			int uid = EnsureUserData(doc);
+			SGLog("AUTOTEST write face userdata uid=%d", uid);
+			for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+				MQObject obj = doc->GetObject(oi);
+				if (obj == NULL) continue;
+				obj->AllocFaceUserData(uid);
+				for (int fi = 0; fi < obj->GetFaceCount(); ++fi){
+					unsigned int mask = 1u;
+					obj->SetFaceUserData(uid, fi, &mask);
+				}
+			}
+			RedrawAllScene();
+		}
+		return;
+	}
+	if (step == 3 && !m_PreviewDirty && !m_PreviewSnapshot.empty()){
+		step = 4;
+		SGLog("AUTOTEST preview reapplied, snapshot objects=%u", (unsigned)m_PreviewSnapshot.size());
+	}
+}
+#endif
+
 void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int height)
 {
+#ifdef SG_AUTOTEST
+	AutoTestHook(doc);
+#endif
 	FlushPreview(doc);
 	if (m_SelDirty){
 		m_SelDirty = false;
@@ -1954,6 +2172,25 @@ void SmoothingGroupPlugin::GroupByCrease(MQDocument doc)
 	RedrawAllScene();
 }
 
+void SmoothingGroupPlugin::OnSaveDocument(MQDocument doc, const char *filename, SAVE_DOCUMENT_PARAM& param)
+{
+	(void)filename; (void)param;
+	if (doc == NULL || m_PreviewSnapshot.empty()) return;
+	// The preview is view state, not document data: save native / authored
+	// normals, then put the preview back so the in-memory document keeps its
+	// appearance after the save.
+	bool previousInternalEdit = m_InternalEdit;
+	m_InternalEdit = true;
+	RestorePreviewNormals(doc, false);
+	m_InternalEdit = previousInternalEdit;
+	if (m_Active && m_PreviewMode > SG_NORMAL_BUILTIN){
+		m_PreviewDirty = true;
+		m_PreviewAllObjects = true;
+		m_PreviewObjectUID = 0;
+		RedrawAllScene();
+	}
+}
+
 //---------------------------------------------------------------------------
 // Legacy E1 persistence reader. New writes are owned by SmoothingGroupIO (E2).
 //---------------------------------------------------------------------------
@@ -1971,6 +2208,8 @@ void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, N
 	m_PreviewAllObjects = false;
 	m_PreviewObjectUID = 0;
 	m_KnownObjectUIDs.clear();
+	m_PreviewMode = -1;          // a new document always starts with native normals
+	m_PreviewSnapshot.clear();
 	m_UserDataID = -1;
 	m_UserDataDoc = NULL;
 	int uid = EnsureUserData(doc);
@@ -2048,6 +2287,8 @@ void SmoothingGroupPlugin::OnEndDocument(MQDocument doc)
 	m_PreviewAllObjects = false;
 	m_PreviewObjectUID = 0;
 	m_KnownObjectUIDs.clear();
+	m_PreviewMode = -1;
+	m_PreviewSnapshot.clear();
 }
 
 //---------------------------------------------------------------------------
