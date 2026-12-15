@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.14
+//   SmoothingGroup for Metasequoia  v3.15
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -631,7 +631,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.14";
+	return "Smoothing Group v3.15";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -2265,12 +2265,19 @@ void SmoothingGroupPlugin::ClearEdgeOverride(MQDocument doc)
 		if (obj->GetUserData(edgeUid, &enabled) && enabled){
 			enabled = 0;
 			obj->SetUserData(edgeUid, &enabled);
+			// Drop the crease values too: otherwise re-enabling explicit edges
+			// later would silently resurrect the old (imported) sharp edges.
+			int nf = obj->GetFaceCount();
+			for (int fi = 0; fi < nf; ++fi){
+				int nv = obj->GetFacePointCount(fi);
+				for (int ci = 0; ci < nv; ++ci) obj->SetFaceEdgeCrease(fi, ci, 0.0f);
+			}
 			if (oi >= (int)m_ObjDirty.size()) m_ObjDirty.resize(oi + 1, 0);
 			m_ObjDirty[oi] = 1;
 			count++;
 		}
 	}
-	SetStatusString(count ? L"已清除显式边覆盖，恢复 SG" : L"没有显式边覆盖");
+	SetStatusString(count ? L"已清除显式边覆盖与折痕，恢复 SG" : L"没有显式边覆盖");
 	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty, false);
 	m_ObjDirty.clear();
 	RedrawAllScene();

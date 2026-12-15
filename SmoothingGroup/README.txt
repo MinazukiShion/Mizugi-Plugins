@@ -1,4 +1,4 @@
-SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.14
+SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.15
 =====================================================
 
 【v3.11–v3.14 变更（2026-12-15/16 全量检修）】
@@ -10,7 +10,8 @@ SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.14
   - 无固定法线的导入文件（轮子6.fbx/轮子另一种2/1test3 等，含 mask）→ 自动接管。
 - “自带法线”清除所有固定法线（含作者法线）且不再恢复快照；保存保留当前（可能是预览）法线；Exit 恢复打开时快照。
 - ImportFBX v1.9.4 在 ByEdge 与 mask 一致时不设显式覆盖；作者法线写 author_normals 标记。
-- 已知：1test3（218,575 面）每次全场景预览重算约 1s，无节流；ClearEdgeOverride 只关 edge_state 不清 crease。
+- v3.15：`清除覆盖（恢复 SG）` 现在同时清掉折痕，避免之后再启用显式边时旧折痕复活。
+- 已知：1test3（218,575 面）每次全场景预览重算约 1s，无节流。
 - 审计报告：D:\Mizuho\audit\sg_interaction.md。
 
 【安装】

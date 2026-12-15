@@ -115,6 +115,31 @@ def pval(node, idx=0, default=None):
     try: return node['props'][idx][1]
     except (IndexError, TypeError): return default
 
+def p70dict(node):
+    """Read a node's Properties70 into {name: value} (first value for scalars)."""
+    out = {}
+    p70 = first(node, 'Properties70') if node else None
+    if p70 is None:
+        return out
+    for p in children(p70, 'P'):
+        nm = pval(p, 0)
+        if isinstance(nm, bytes):
+            nm = nm.decode('utf-8', 'replace')
+        if nm is None:
+            continue
+        vals = []
+        for x in p['props'][4:]:
+            v = x[1]
+            if isinstance(v, bytes):
+                v = v.decode('utf-8', 'replace')
+            vals.append(v)
+        out[str(nm)] = vals[0] if len(vals) == 1 else vals
+    return out
+
+def vv_at(vi, i):
+    x = vi[i]
+    return (~x) if x < 0 else x
+
 def collect(node, name, out=None):
     if out is None: out=[]
     if node['name'] == name: out.append(node)
@@ -224,6 +249,17 @@ def validate(path):
         if src in geometry_ids and dst in model_ids: model_geom[dst].append(src)
         if src in material_ids and dst in model_ids: model_mats[dst].append(src)
         if src in attr_ids and dst in model_ids: model_attrs[dst].append(src)
+    # Rotation semantics: Blender ignores RotationOrder unless RotationActive is
+    # true, so every exported Model must advertise both (F-01).
+    for mid in sorted(model_ids):
+        pr = p70dict(ids[mid])
+        ro = pr.get('RotationOrder')
+        ra = pr.get('RotationActive')
+        if ro is not None and ro != 3:
+            errors.append("Model %s RotationOrder is %r (expected 3/YXZ)" % (mid, ro))
+        if ro is not None and ra not in (True, 1):
+            errors.append("Model %s lacks RotationActive=true (Blender ignores RotationOrder)" % mid)
+    uv_layer_names = set()
     for mid in model_ids:
         m=model_mats[mid]
         for geom in model_geom[mid]:
@@ -290,6 +326,92 @@ def validate(path):
                         errors.append("Geometry %s smoothing count %d does not match Edges count" % (geom,len(sm)))
                     elif any(v not in (0,1) for v in sm):
                         errors.append("Geometry %s smoothing values must be 0 or 1" % geom)
+            for uvnode in children(g,'LayerElementUV'):
+                nm=pval(first(uvnode,'Name'))
+                if isinstance(nm,bytes): nm=nm.decode('utf-8','replace')
+                if nm: uv_layer_names.add(nm)
+
+            # Layer -> LayerElement TypedIndex references must resolve.
+            type_elems = collections.defaultdict(list)
+            for c in g['children']:
+                if c['name'].startswith('LayerElement'):
+                    type_elems[c['name']].append(c)
+            layers = children(g,'Layer')
+            referenced = set()
+            for li, L in enumerate(layers):
+                for le in children(L,'LayerElement'):
+                    typ = pval(first(le,'Type')); tidx = pval(first(le,'TypedIndex'))
+                    if isinstance(typ,bytes): typ = typ.decode('utf-8','replace')
+                    if typ is None or not isinstance(tidx,int):
+                        errors.append("Geometry %s Layer %d malformed LayerElement reference (type=%r index=%r)" % (geom,li,typ,tidx)); continue
+                    if tidx < 0 or tidx >= len(type_elems.get(typ,[])):
+                        errors.append("Geometry %s Layer %d references %s TypedIndex %s but %d exist" % (geom,li,typ,tidx,len(type_elems.get(typ,[]))))
+                    else:
+                        referenced.add((typ,tidx))
+            for typ, elems in type_elems.items():
+                for k in range(len(elems)):
+                    if (typ,k) not in referenced:
+                        errors.append("Geometry %s %s[%d] is never referenced by a Layer" % (geom,typ,k))
+
+            # Topology summary (warnings: valid FBX can be non-manifold, but our
+            # exporter should at least make it visible) and explicit-edge/mask
+            # consistency (F-03: Universal writes both; MaxSG writes only masks).
+            starts=[]; s=0
+            for i,x in enumerate(vi):
+                if x<0: starts.append((s,i+1)); s=i+1
+            inc=collections.defaultdict(list); repeated_faces=0
+            for fi,(a0,b0) in enumerate(starts):
+                vs=[vv_at(vi,k) for k in range(a0,b0)]
+                if len(set(vs))<len(vs): repeated_faces+=1
+                n=len(vs)
+                for k in range(n):
+                    a,b=vs[k],vs[(k+1)%n]
+                    inc[(min(a,b),max(a,b))].append(fi)
+            boundary=sum(1 for fl in inc.values() if len(fl)<2)
+            nonman=sum(1 for fl in inc.values() if len(fl)>2)
+            if repeated_faces:
+                warnings.append("Geometry %s has %d face(s) with repeated vertices (degenerate)" % (geom,repeated_faces))
+            if nonman:
+                warnings.append("Geometry %s topology: %d non-manifold edges" % (geom,nonman))
+            sm_byedge=None; sm_masks=None
+            for smnode in children(g,'LayerElementSmoothing'):
+                smap=pval(first(smnode,'MappingInformationType'))
+                if isinstance(smap,bytes): smap=smap.decode('utf-8','replace')
+                arr=pval(first(smnode,'Smoothing'),0,[])
+                if smap=='ByEdge': sm_byedge=arr
+                elif smap=='ByPolygon': sm_masks=arr
+            if sm_byedge is not None and sm_masks is not None and edges is not None:
+                ev=pval(edges,0,[])
+                pair2val={}
+                for ei,cidx in enumerate(ev):
+                    if cidx<0 or cidx>=len(vi): continue
+                    if vi[cidx]<0:
+                        f0=cidx
+                        while f0>0 and vi[f0-1]>=0: f0-=1
+                        a,b=vv_at(vi,cidx),vv_at(vi,f0)
+                    else:
+                        a,b=vv_at(vi,cidx),vv_at(vi,cidx+1)
+                    pair2val[(min(a,b),max(a,b))]=sm_byedge[ei] if ei<len(sm_byedge) else 0
+                mism=0; checked=0
+                for key,fl in inc.items():
+                    val=pair2val.get(key)
+                    if val is None: continue
+                    checked+=1
+                    if len(fl)<2:
+                        exp=1
+                    else:
+                        exp=1
+                        for i in range(len(fl)):
+                            for j in range(i+1,len(fl)):
+                                if (sm_masks[fl[i]] & sm_masks[fl[j]])==0: exp=0; break
+                            if not exp: break
+                    if exp!=val: mism+=1
+                if all(m==0 for m in sm_masks):
+                    if sm_byedge is not None:
+                        warnings.append("Geometry %s has all-zero ByPolygon masks (%d faces) while ByEdge is present (conflict; MaxSG writes group 0)" % (geom,len(sm_masks)))
+                if mism:
+                    warnings.append("Geometry %s: ByEdge differs from mask-derived on %d/%d edges (explicit edge override)" % (geom,mism,checked))
+
             layer=first(g,'Layer')
             if not layer or pval(layer,0) != 0:
                 errors.append("Geometry %s Layer index missing or not zero" % geom)
@@ -334,6 +456,17 @@ def validate(path):
             if isinstance(mv,bytes): mv = mv.decode('utf-8','replace')
             if mv and mv not in video_media:
                 warnings.append("Texture %s Media %r does not match any Video node name" % (tid,mv))
+
+    # Texture UVSet binding must name a UV layer that actually exists (F-04).
+    tex_uvsets=set()
+    for tid in texture_ids:
+        uvs=p70dict(ids[tid]).get('UVSet')
+        if isinstance(uvs,str) and uvs: tex_uvsets.add(uvs)
+    for uvs in sorted(tex_uvsets):
+        if not uv_layer_names:
+            warnings.append("Texture UVSet %r but scene has no UV layers" % uvs)
+        elif uvs not in uv_layer_names:
+            errors.append("Texture UVSet %r does not match any UV layer name (%s)" % (uvs, sorted(uv_layer_names)[:6]))
 
     print("FBX version:",version)
     print("File size:",len(data))

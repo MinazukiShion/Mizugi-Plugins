@@ -299,7 +299,7 @@ struct MeshData {
 struct MaterialData { int sourceIndex; int64_t id; std::string name; MQMaterial material; TextureSlotData diffuse,alpha,bump; MaterialData():sourceIndex(-1),id(0),material(NULL){} };
 
 // Resolve a Metasequoia material texture path; fall back to the stored path.
-static void FillTextureSlot(MQDocument doc,const wchar_t *fbxPath,const std::wstring &stored,UINT uvChannel,TextureSlotData &t){
+static void FillTextureSlot(MQDocument doc,const wchar_t *fbxPath,const std::wstring &stored,UINT uvChannel,const std::map<UINT,std::wstring> &channelNames,TextureSlotData &t){
     if(stored.empty())return;
     wchar_t resolved[MAX_PATH]={0};
     if(doc->FindMappingFile(resolved,stored.c_str(),MQMAPPING_TEXTURE)&&resolved[0])t.absolute=resolved;
@@ -311,7 +311,13 @@ static void FillTextureSlot(MQDocument doc,const wchar_t *fbxPath,const std::wst
     wchar_t rel[MAX_PATH*2]={0};
     if(PathRelativePathToW(rel,fdir.c_str(),FILE_ATTRIBUTE_DIRECTORY,t.absolute.c_str(),0)&&rel[0])t.relative=rel;
     else t.relative=t.absolute;
-    std::wstring uvName=doc->GetUVChannelName(uvChannel);
+    // Match the UV layer names actually written for the exported meshes first
+    // (this includes the primaryuv fallback used when the host has no channel
+    // name), then fall back to the host channel name.
+    std::wstring uvName;
+    std::map<UINT,std::wstring>::const_iterator ci=channelNames.find(uvChannel);
+    if(ci!=channelNames.end())uvName=ci->second;
+    if(uvName.empty())uvName=doc->GetUVChannelName(uvChannel);
     t.uvSet=uvName.empty()?(L"UVSet"+std::to_wstring((unsigned long long)uvChannel)):uvName;
 }
 
@@ -688,6 +694,15 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
         if(m.hasMesh){for(size_t k=0;k<m.usedMaterials.size();k++){if(m.usedMaterials[k]<0)needFallback=true;else usedMaterials.insert(m.usedMaterials[k]);}}
         objects.push_back(m);
     }
+    // UV layer names as actually written (per channel), for Texture.UVSet.
+    std::map<UINT,std::wstring> uvChannelNames;
+    for(size_t oi=0;oi<objects.size();oi++){
+        for(size_t k=0;k<objects[oi].uvSets.size();k++){
+            const UVSetData &u=objects[oi].uvSets[k];
+            if(!u.name.empty() && uvChannelNames.find(u.id)==uvChannelNames.end())
+                uvChannelNames[u.id]=MQEncoding::Utf8ToWide(u.name.c_str());
+        }
+    }
     std::vector<MaterialData> materials;int matCount=doc->GetMaterialCount();
     for(std::set<int>::const_iterator it=usedMaterials.begin();it!=usedMaterials.end();++it){if(*it<0||*it>=matCount)continue;MaterialData md;md.sourceIndex=*it;md.material=doc->GetMaterial(*it);md.name=md.material?SafeName(md.material->GetNameW(),("Material"+std::to_string(*it)).c_str()):("Material"+std::to_string(*it));materials.push_back(md);}
     if(needFallback){MaterialData md;md.sourceIndex=-1;md.name="_Unattached";materials.push_back(md);}
@@ -705,9 +720,9 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     std::vector<VideoRec> videos;std::map<std::wstring,size_t> videoByPath;size_t textureCount=0;
     for(size_t i=0;i<materials.size();i++){
         MQMaterial mat=materials[i].material;if(!mat)continue;
-        FillTextureSlot(doc,path,mat->GetTextureNameW(),mat->GetTextureUVChannel(),materials[i].diffuse);
-        FillTextureSlot(doc,path,mat->GetAlphaNameW(),mat->GetAlphaUVChannel(),materials[i].alpha);
-        FillTextureSlot(doc,path,mat->GetBumpNameW(),mat->GetBumpUVChannel(),materials[i].bump);
+        FillTextureSlot(doc,path,mat->GetTextureNameW(),mat->GetTextureUVChannel(),uvChannelNames,materials[i].diffuse);
+        FillTextureSlot(doc,path,mat->GetAlphaNameW(),mat->GetAlphaUVChannel(),uvChannelNames,materials[i].alpha);
+        FillTextureSlot(doc,path,mat->GetBumpNameW(),mat->GetBumpUVChannel(),uvChannelNames,materials[i].bump);
         TextureSlotData *slots[3]={&materials[i].diffuse,&materials[i].alpha,&materials[i].bump};
         for(int s=0;s<3;s++){
             TextureSlotData *t=slots[s];if(!t->Valid())continue;
@@ -792,11 +807,27 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     w.End(true);w.Begin("Takes");w.Begin("Current");w.PropStr("");w.End();w.End(true);
     size_t polygonTotal=0,cornerTotal=0,uvSetTotal=0,explicitMeshes=0,sgMeshes=0,smoothEdges=0,sharpEdges=0;
+    size_t writtenByEdge=0,writtenByPolygon=0,writtenNormals=0,writtenFallbackNormals=0,zeroMaskMeshes=0,zeroMaskFaces=0;
     for(size_t i=0;i<objects.size();i++){
         polygonTotal+=objects[i].faceMaterials.size();cornerTotal+=objects[i].polygonIndices.size();uvSetTotal+=objects[i].uvSets.size();
         if(objects[i].smoothingMode&1)explicitMeshes++;
         if(objects[i].smoothingMode&2)sgMeshes++;
         for(size_t j=0;j<objects[i].smoothing.size();j++){if(objects[i].smoothing[j])smoothEdges++;else sharpEdges++;}
+        if(!objects[i].hasMesh)continue; // Null nodes have no Geometry/layers
+        // Actual layers written by WriteGeometry (same decision logic).
+        const bool hasSG=(objects[i].smoothingMode&2)!=0;
+        const bool hasSmoothingData=objects[i].smoothingMode!=0;
+        const bool locked=options.preset==FBXPreset::LockedAppearance;
+        const bool maxSG=options.preset==FBXPreset::MaxSG;
+        bool wbE=!locked&&!maxSG&&hasSmoothingData; if(!options.writeByEdge)wbE=false;
+        bool wbP=!locked&&hasSG; if(!options.writeByPolygon)wbP=false;
+        bool wN=locked||(!wbE&&!wbP);
+        if(wbE)writtenByEdge++; if(wbP)writtenByPolygon++;
+        if(wN){writtenNormals++; if(!locked)writtenFallbackNormals++;}
+        if(hasSG){
+            bool any=false; for(size_t j=0;j<objects[i].faceMasks.size();j++)if(objects[i].faceMasks[j]){any=true;break;}
+            if(!any){zeroMaskMeshes++;zeroMaskFaces+=objects[i].faceMasks.size();}
+        }
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
@@ -805,6 +836,9 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
     log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges);
     log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; fixed_normals=%d",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeCustomNormals?1:0);
+    log.Line(L"LayersWritten: byedge_meshes=%llu bypolygon_meshes=%llu normal_meshes=%llu fallback_normal_meshes=%llu",(unsigned long long)writtenByEdge,(unsigned long long)writtenByPolygon,(unsigned long long)writtenNormals,(unsigned long long)writtenFallbackNormals);
+    if(writtenFallbackNormals)log.Line(L"WARN: %llu mesh(es) had smoothing data that the preset cannot express as a smoothing layer; fixed normals were written instead (MaxSG drops explicit edges when there is no SG data).",(unsigned long long)writtenFallbackNormals);
+    if(zeroMaskMeshes)log.Line(L"WARN: %llu SG mesh(es) (%llu faces) have all-zero masks: MaxSG writes smoothing group 0 (expected hard in Max); Universal writes ByEdge from explicit edges.",(unsigned long long)zeroMaskMeshes,(unsigned long long)zeroMaskFaces);
     log.Line(L"Textures: texture_nodes=%llu video_nodes=%llu (external files referenced, not embedded)",(unsigned long long)textureCount,(unsigned long long)videos.size());
     log.Line(L"Coordinate system: Y-up; UnitScaleFactor=100 cm per unit (Metasequoia unit = meter); world vertices use GetGlobalInverseMatrix and normals use transpose(global); preset controls smoothing and fixed normals.");
     log.Line(L"Note: lights/cameras as native FBX attributes, bones/skin, and animation are not exported in this version.");

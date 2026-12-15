@@ -5,10 +5,13 @@ ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.8
 
 【v2.8 变更（2026-12-16 全量检修）】
 - 模板与每个 Model 写入 RotationActive=true：Blender 4.2.3/5.3 才会按 RotationOrder=3(YXZ) 解释 Lcl Rotation；多轴局部旋转已验证（RotationActive 缺失时 Blender 按 XYZ，矩阵差 0.0514；修复后按 YXZ，差 5.8e-11）。
+- Texture.UVSet 现在优先使用实际写出的 UV 层名（含 primaryuv 回退），与几何层名一致（修 F-04）。
+- 导出日志新增 `LayersWritten:`（实际写出的 ByEdge/ByPolygon/Normal 网格数）；MaxSG 无法表达显式边而回退固定法线、以及 mask 全零且有 ByEdge 冲突时输出 WARN（F-02/F-03/F-06）。
+- validate_fbx.py 新增检查：RotationOrder/RotationActive、Layer→LayerElement TypedIndex 引用、Texture.UVSet 与 UV 层名匹配、退化面/非流形/ByEdge-vs-mask 冲突/全零 mask 警告（F-05）。
 - 已知行为（审计结论，暂未改语义）：
-  - MaxSG 在只有显式边、没有 SG 数据时回退为固定法线，不保留显式边（README 旧说法不准确）。
+  - MaxSG 在只有显式边、没有 SG 数据时回退为固定法线，不保留显式边（现在会 WARN；README 旧说法不准确）。
   - 通用预设不写固定法线；作者自定义法线不保证保留（要逐角外观请用 Locked）。
-  - validate_fbx.py 只做结构校验，不查旋转顺序/层引用/显式边与 mask 冲突/退化面/UVSet（见 export_audit.md F-05）。
+  - 隐藏对象/隐藏面仍会被跳过（F-07）。
 - 详细审计、未修项与回归矩阵：D:\Mizuho\audit\export_audit.md。
 
 【安装】
