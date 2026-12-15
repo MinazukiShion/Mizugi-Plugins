@@ -1,7 +1,15 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.7
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.8
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.8 变更（2026-12-16 全量检修）】
+- 模板与每个 Model 写入 RotationActive=true：Blender 4.2.3/5.3 才会按 RotationOrder=3(YXZ) 解释 Lcl Rotation；多轴局部旋转已验证（RotationActive 缺失时 Blender 按 XYZ，矩阵差 0.0514；修复后按 YXZ，差 5.8e-11）。
+- 已知行为（审计结论，暂未改语义）：
+  - MaxSG 在只有显式边、没有 SG 数据时回退为固定法线，不保留显式边（README 旧说法不准确）。
+  - 通用预设不写固定法线；作者自定义法线不保证保留（要逐角外观请用 Locked）。
+  - validate_fbx.py 只做结构校验，不查旋转顺序/层引用/显式边与 mask 冲突/退化面/UVSet（见 export_audit.md F-05）。
+- 详细审计、未修项与回归矩阵：D:\Mizuho\audit\export_audit.md。
 
 【安装】
 将 ExportFBXNative.dll 复制到：

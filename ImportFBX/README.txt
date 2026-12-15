@@ -1,7 +1,16 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.3
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.4
 ==================================================
 
 基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
+
+【v1.9.4 变更（2026-12-16 全量检修）】
+- ByEdge 与 ByPolygon mask 推导逐边一致时不再写入 edge_state/折痕：避免 SG 预览被“显式折痕优先”锁死，导入后改分组立即生效。只有真正与 mask 不一致的显式边（或无 mask 的 ByEdge）才保留显式覆盖。
+- 写入对象用户数据 author_normals=1 标记作者法线；SmoothingGroup v3.14 不会把这类固定法线自动覆盖为 SG 预览。
+- 共享同一 Geometry 的多个 Model（实例化）复用同一份原始 mask，不再出现第一个实例有组、后续实例丢失。
+- 移除 ufbx.c 中的调试 stderr 输出（编译时定义 MQFBX_TRACE 可重新开启）。
+- fbx_debug.log 末尾新增 edge_state_explicit/derived、author_normal_meshes 字段。
+- 已知限制不变：原始 mask 读取仅支持 FBX 7.0–7.4 未压缩 int32 ByPolygon Direct；7.5/压缩/ASCII 走岛屿回退。
+- 审计报告：D:\Mizuho\audit\import_audit.md；证据：roundtrip_evidence.md。
 
 【安装】
 将 ImportFBX.dll 复制到：

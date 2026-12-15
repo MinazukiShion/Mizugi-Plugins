@@ -1,5 +1,5 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.7
+// ExportFBXNative for Metasequoia v2.8
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
 // per-corner normals, all available UV channels, and edge indices.
@@ -183,7 +183,10 @@ static void WriteNodeTemplate(FbxWriter &w){
     PScalar(w,"RotationStiffnessX","double","Number","",0);PScalar(w,"RotationStiffnessY","double","Number","",0);PScalar(w,"RotationStiffnessZ","double","Number","",0);
     PScalar(w,"AxisLen","double","Number","",10);
     PVectorMeta(w,"PreRotation","Vector3D","Vector","",0,0,0);PVectorMeta(w,"PostRotation","Vector3D","Vector","",0,0,0);
-    PBool(w,"RotationActive",false);PVectorMeta(w,"RotationMin","Vector3D","Vector","",0,0,0);PVectorMeta(w,"RotationMax","Vector3D","Vector","",0,0,0);
+    // RotationOrder must actually be honoured by importers. Blender's FBX
+    // reader ignores RotationOrder when RotationActive is false/absent, so the
+    // default and every exported Model below advertise active euler rotation.
+    PBool(w,"RotationActive",true);PVectorMeta(w,"RotationMin","Vector3D","Vector","",0,0,0);PVectorMeta(w,"RotationMax","Vector3D","Vector","",0,0,0);
     PBool(w,"RotationMinX",false);PBool(w,"RotationMinY",false);PBool(w,"RotationMinZ",false);PBool(w,"RotationMaxX",false);PBool(w,"RotationMaxY",false);PBool(w,"RotationMaxZ",false);
     PEnum(w,"InheritType",0);PBool(w,"ScalingActive",false);
     PVectorMeta(w,"ScalingMin","Vector3D","Vector","",0,0,0);PVectorMeta(w,"ScalingMax","Vector3D","Vector","",1,1,1);
@@ -536,7 +539,7 @@ static void WriteModelProperties(FbxWriter &w,const MeshData &m){
     // Metasequoia stores heading(Y), pitch(X), bank(Z); FBX order 3 is YXZ.
     PVectorMeta(w,"Lcl Rotation","Lcl Rotation","","A",m.rot.pich,m.rot.head,m.rot.bank);
     PVectorMeta(w,"Lcl Scaling","Lcl Scaling","","A",m.scale.x,m.scale.y,m.scale.z);
-    PEnum(w,"RotationOrder",3);PEnum(w,"InheritType",1);
+    PEnum(w,"RotationOrder",3);PBool(w,"RotationActive",true);PEnum(w,"InheritType",1);
     PScalar(w,"Visibility","Visibility","","A",1.0);PBegin(w,"Visibility Inheritance","Visibility Inheritance","","");w.PropI32(1);PEnd(w);
     PInt(w,"DefaultAttributeIndex",0);
     w.End(true);
@@ -657,7 +660,7 @@ static const char *ExportFileTypeName(int index){
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.7 (Universal / MaxSG / Locked Appearance)";}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.8 (Universal / MaxSG / Locked Appearance)";}
     virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
     virtual const char *EnumFileExt(int i){return i>=0&&i<3?"fbx":NULL;}
     virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options=MakeFBXOptions(index);return WriteFBX(filename,doc,options)?TRUE:FALSE;}
@@ -730,10 +733,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.7");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.8");w.End();w.End(true);
     unsigned char fid[16]={0};FILETIME ft;GetSystemTimeAsFileTime(&ft);memcpy(fid,&ft,8);DWORD pid=GetCurrentProcessId(),tick=GetTickCount();memcpy(fid+8,&pid,4);memcpy(fid+12,&tick,4);std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];sprintf(ct,"%04u-%02u-%02u %02u:%02u:%02u:%03u",(unsigned)now.wYear,(unsigned)now.wMonth,(unsigned)now.wDay,(unsigned)now.wHour,(unsigned)now.wMinute,(unsigned)now.wSecond,(unsigned)now.wMilliseconds);
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.7");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.8");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -797,7 +800,7 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.7: SUCCESS");
+    log.Line(L"ExportFBXNative v2.8: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
     log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges);

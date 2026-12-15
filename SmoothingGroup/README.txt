@@ -1,10 +1,22 @@
-SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.6
+SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.14
 =====================================================
+
+【v3.11–v3.14 变更（2026-12-15/16 全量检修）】
+- 预览不再在切到旋转等工具时退出：SG 预览保留并在旋转/撤销/重做后按新几何重算（即使面板未激活）。
+- 自动接管（打开文档时套用 SG 预览）只在“存在真实非零 SG mask + 无作者法线标记 + 固定法线与当前预览一致（或尚无固定法线）”时发生；否则保留原法线并在 sg_debug.log 记录原因。
+  - 阿松大.mqoz（FIX 与当前 mask 预览 0 mismatch）→ 自动接管。
+  - 轮子6.mqoz（FIX 来自旧预览/作者法线，15,216/25,664 角 >0.5°）→ 不接管；按“平滑组”可显式重算。
+  - 导入的 UCtankSmooth/5Cockpit2 等带作者法线的文件 → 不接管；作者法线保留。
+  - 无固定法线的导入文件（轮子6.fbx/轮子另一种2/1test3 等，含 mask）→ 自动接管。
+- “自带法线”清除所有固定法线（含作者法线）且不再恢复快照；保存保留当前（可能是预览）法线；Exit 恢复打开时快照。
+- ImportFBX v1.9.4 在 ByEdge 与 mask 一致时不设显式覆盖；作者法线写 author_normals 标记。
+- 已知：1test3（218,575 面）每次全场景预览重算约 1s，无节流；ClearEdgeOverride 只关 edge_state 不清 crease。
+- 审计报告：D:\Mizuho\audit\sg_interaction.md。
 
 【安装】
 将 SmoothingGroup.dll 复制到：
   %APPDATA%\tetraface\Metasequoia4_x64\Plugins\Command\
-将 SmoothingGroupIO.dll v1.3 复制到：
+将 SmoothingGroupIO.dll v1.5 复制到：
   %APPDATA%\tetraface\Metasequoia4_x64\Plugins\Station\
 两者应一起更新。
 

@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.11
+//   SmoothingGroup for Metasequoia  v3.14
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -44,6 +44,7 @@ HINSTANCE g_hInstance;
 #endif
 #define SG_UDATA_NAME "sgmask"
 #define SG_EDGE_STATE_NAME "edge_state"
+#define SG_AUTHOR_NORMALS_NAME "author_normals"
 #define SG_E2_MASK_MARKER "sg_e2_mask_present"
 #define SG_E2_EDGE_MARKER "sg_e2_edge_present"
 #define SG_MAX_GROUP 32
@@ -168,6 +169,7 @@ public:
 	int m_PreviewMaterialIndex = -1;
 	bool m_InternalEdit = false;
 	bool m_PreviewDirty = false;
+	bool m_AutoAdoptChecked = false;
 	bool m_PreviewAllObjects = false;
 	UINT m_PreviewObjectUID = 0;
 	DWORD m_PreviewModifiedTick = 0;
@@ -629,7 +631,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.11";
+	return "Smoothing Group v3.14";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -1924,6 +1926,83 @@ static bool DocumentHasFixedNormals(MQDocument doc)
 	return false;
 }
 
+// A face-userdata UID can exist with every mask still zero (the plugin creates
+// it as soon as it is activated), so auto-adopt must look for real mask data,
+// not merely for the UID.
+static bool DocumentHasSGMasks(MQDocument doc)
+{
+	if (doc == NULL) return false;
+	int uid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
+	if (uid <= 0) return false;
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL) continue;
+		int nf = obj->GetFaceCount();
+		for (int fi = 0; fi < nf; ++fi){
+			unsigned int mask = 0;
+			if (obj->GetFaceUserData(uid, fi, &mask) && mask) return true;
+		}
+	}
+	return false;
+}
+
+// ImportFBX marks objects whose fixed normals are authored normals from the
+// FBX file. Those must not be silently replaced by SG preview on open.
+static bool DocumentHasAuthorNormals(MQDocument doc)
+{
+	if (doc == NULL) return false;
+	int uid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+	if (uid <= 0) return false;
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL) continue;
+		char enabled = 0;
+		if (obj->GetUserData(uid, &enabled) && enabled) return true;
+	}
+	return false;
+}
+
+// Compare saved FIX normals with what the SG preview would compute. Used only
+// to avoid silently replacing a saved normal set that does not correspond to
+// the current masks. A tiny fraction (<=1% of FIX corners beyond 2 degrees) is
+// tolerated for numeric/weighting differences.
+static bool FixedNormalsMatchPreview(MQDocument doc, int mode, float angleDeg)
+{
+	if (doc == NULL || mode <= SG_NORMAL_BUILTIN) return true;
+	int uid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
+	if (uid <= 0) return false;
+	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
+	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
+	const float cos2 = cosf(2.0f * 3.14159265f / 180.0f);
+	long long total = 0, bad = 0;
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL || obj->GetFaceCount() <= 0) continue;
+		ObjInfo info;
+		AnalyzeObject(obj, uid, info, edgeUid);
+		std::vector<MQPoint> corners = ComputeCornerNormals(info, mode, cosT);
+		size_t idx = 0;
+		int nf = (int)info.fverts.size();
+		for (int fi = 0; fi < nf; ++fi){
+			int nv = (int)info.fverts[fi].size();
+			for (int ci = 0; ci < nv; ++ci){
+				if (idx < corners.size()){
+					BYTE flag = 0; MQPoint stored(0, 0, 0);
+					obj->GetFaceVertexNormal(fi, ci, flag, stored);
+					if (flag == MQOBJECT_NORMAL_FIX){
+						++total;
+						const MQPoint &c = corners[idx];
+						if (c.x * stored.x + c.y * stored.y + c.z * stored.z < cos2) ++bad;
+					}
+				}
+				++idx;
+			}
+		}
+	}
+	if (total == 0) return true; // nothing saved to overwrite
+	return bad * 100 <= total;   // <=1% corners beyond 2 degrees
+}
+
 #ifdef SG_AUTOTEST
 void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
 {
@@ -2020,18 +2099,36 @@ void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int 
 		}
 	}
 #endif
-	// Auto-adopt: a document that has SG masks and saved fixed normals gets
-	// the SG preview applied when it is opened, so rotating it keeps the SG
-	// look instead of leaving stale fixed normals behind. Pressing
-	// "native normals" switches to auto normals; it is not re-adopted.
-	if (m_PreviewMode == -1 && doc != NULL &&
-		doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME) > 0 &&
-		DocumentHasFixedNormals(doc)){
-		m_PreviewMode = SG_NORMAL_SG;
-		m_PreviewDirty = true;
-		m_PreviewAllObjects = true;
-		m_PreviewObjectUID = 0;
-		SGLog("auto-adopt SG preview (document has SG masks + fixed normals)");
+	// Auto-adopt: a document that has real SG mask data (and no authored
+	// normals) gets the SG preview when it is opened, so rotating it keeps the
+	// SG look instead of leaving stale fixed normals behind. When the file has no
+	// fixed normals yet (e.g. an imported FBX from the Universal/MaxSG preset),
+	// the preview is applied too: MQ auto normals ignore SG masks and ByEdge
+	// creases and would otherwise show a smooth model.
+	// The preview is NOT applied when:
+	//  - there are no real masks (the plugin may have created an empty sgmask
+	//    user-data slot on activation; that must not trigger a preview),
+	//  - ImportFBX marked the fixed normals as authored data, or
+	//  - the saved fixed normals do not match what the SG preview would compute
+	//    (e.g. 轮子6.mqoz, whose FIX came from an older/author normal set):
+	//    silently changing the saved appearance on open is worse than asking
+	//    the user to press "平滑组".
+	// Pressing "native normals" switches to auto normals; it is not re-adopted.
+	if (m_PreviewMode == -1 && !m_AutoAdoptChecked && doc != NULL && doc->GetObjectCount() > 0){
+		m_AutoAdoptChecked = true;
+		if (DocumentHasSGMasks(doc)){
+			if (DocumentHasAuthorNormals(doc)){
+				SGLog("auto-adopt skipped: SG masks present but fixed normals are authored (imported)");
+			}else if (!DocumentHasFixedNormals(doc) || FixedNormalsMatchPreview(doc, SG_NORMAL_SG, m_Angle)){
+				m_PreviewMode = SG_NORMAL_SG;
+				m_PreviewDirty = true;
+				m_PreviewAllObjects = true;
+				m_PreviewObjectUID = 0;
+				SGLog("auto-adopt SG preview (fixed=%d)", DocumentHasFixedNormals(doc) ? 1 : 0);
+			}else{
+				SGLog("auto-adopt skipped: fixed normals differ from current SG preview");
+			}
+		}
 	}
 	FlushPreview(doc);
 	if (m_SelDirty){
@@ -2270,6 +2367,7 @@ void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, N
 	m_PreviewObjectUID = 0;
 	m_KnownObjectUIDs.clear();
 	m_PreviewMode = -1;          // a new document always starts with native normals
+	m_AutoAdoptChecked = false;
 	m_PreviewSnapshot.clear();
 	m_UserDataID = -1;
 	m_UserDataDoc = NULL;
@@ -2345,6 +2443,7 @@ void SmoothingGroupPlugin::OnEndDocument(MQDocument doc)
 	m_UserDataID = -1;
 	m_UserDataDoc = NULL;
 	m_PreviewDirty = false;
+	m_AutoAdoptChecked = false;
 	m_PreviewAllObjects = false;
 	m_PreviewObjectUID = 0;
 	m_KnownObjectUIDs.clear();

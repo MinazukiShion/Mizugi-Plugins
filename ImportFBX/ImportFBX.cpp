@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.9.3
+//   ImportFBX for Metasequoia  v1.9.4
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
@@ -32,6 +32,7 @@
 #define SG_PRODUCT 0x53473031
 #define SG_PLUGIN  0x7C49A2E1
 #define SG_EDGE_STATE_NAME "edge_state"
+#define SG_AUTHOR_NORMALS_NAME "author_normals"
 #define SG_UDATA_NAME "sgmask"
 #define SG_PRIVATE_UV_INFO "uvmeta"
 #define SG_PRIMARY_UV_NAME "primaryuv"
@@ -75,7 +76,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.3 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.4 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -92,6 +93,7 @@ struct FBXImportContext {
 	std::map<std::string, UINT> uvChannelByName; // FBX uv set name -> MQ channel ID
 	std::string fbxDir;
 	int edgeStateUid = -1;
+	int authorNormalsUid = -1;
 	int sgMaskUid = -1;
 	int privateMetaUid = -1;
 	int primaryNameUid = -1;
@@ -104,8 +106,14 @@ struct FBXImportContext {
 	int uvChannelCount = 0;
 	int textureCount = 0;
 	int rawMaskHitCount = 0, rawMaskMissCount = 0;
+	int edgeStateExplicitCount = 0, edgeStateDerivedCount = 0;
+	int authorNormalMeshCount = 0;
 	std::map<std::string, std::vector<std::vector<int32_t> > > rawSmoothingByGeometry;
 	std::map<std::string, size_t> rawSmoothingCursor;
+	// Shared Geometry (multiple Model nodes / instances) reuses the same ufbx
+	// mesh; the raw mask lookup must reuse the same mask array instead of
+	// consuming the per-geometry cursor once per instance.
+	std::map<const ufbx_mesh*, const std::vector<int32_t>*> rawMaskCache;
 };
 
 struct RawFbxNode {
@@ -217,6 +225,18 @@ static const std::vector<int32_t> *RawMasksForMesh(FBXImportContext &ctx, const 
 		if (it->second[i].size() == faceCount){ cursor = i+1; ctx.rawMaskHitCount++; return &it->second[i]; }
 	}
 	cursor = it->second.size(); ctx.rawMaskMissCount++; return NULL;
+}
+
+static const std::vector<int32_t> *RawMasksForMeshCached(FBXImportContext &ctx, const ufbx_mesh *mesh) {
+	if (mesh == NULL) return NULL;
+	std::map<const ufbx_mesh*, const std::vector<int32_t>*>::const_iterator it = ctx.rawMaskCache.find(mesh);
+	if (it != ctx.rawMaskCache.end()){
+		if (it->second) ctx.rawMaskHitCount++; else ctx.rawMaskMissCount++;
+		return it->second;
+	}
+	const std::vector<int32_t> *result = RawMasksForMesh(ctx, mesh->name.data, mesh->faces.count);
+	ctx.rawMaskCache[mesh] = result;
+	return result;
 }
 
 struct FBXEdgeImport {
@@ -417,14 +437,13 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 			matMap[mi] = ImportMaterial(ctx, mesh->materials.data[mi]);
 
 		bool hasExplicitSmoothing = mesh->edge_smoothing.count > 0 && mesh->edge_smoothing.count == mesh->edges.count;
-		const std::vector<int32_t> *rawFaceMasks = RawMasksForMesh(ctx, mesh->name.data, mesh->faces.count);
+		const std::vector<int32_t> *rawFaceMasks = RawMasksForMeshCached(ctx, mesh);
 		bool hasRawFaceMasks = rawFaceMasks != NULL;
 		// ByPolygon, ByEdge and normal-discontinuity inference are independent
 		// sources. Raw masks always win over inferred creases; ByEdge is kept
 		// independently even when ByPolygon is also present.
 		bool hasFaceSmoothing = mesh->face_smoothing.count > 0 && mesh->face_smoothing.count == mesh->faces.count;
 		bool inferEdgeState = !hasRawFaceMasks && !hasExplicitSmoothing && !hasFaceSmoothing && mesh->vertex_normal.exists;
-		bool hasEdgeState = hasExplicitSmoothing || inferEdgeState;
 		if (hasRawFaceMasks) obj->AllocFaceUserData(ctx.sgMaskUid);
 		std::map<std::pair<uint32_t,uint32_t>, size_t> edgeMap;
 		std::map<std::pair<uint32_t,uint32_t>, std::vector<FBXEdgeImport> > edgeIncidents;
@@ -435,11 +454,6 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 				uint32_t a = mesh->vertex_indices.data[edge.a], b = mesh->vertex_indices.data[edge.b];
 				edgeMap[std::make_pair(std::min(a,b),std::max(a,b))] = ei;
 			}
-		}
-		if (hasEdgeState){
-			obj->AllocUserData(ctx.edgeStateUid);
-			char enabled = 1;
-			obj->SetUserData(ctx.edgeStateUid, &enabled);
 		}
 
 		int numVerts = (int)mesh->vertices.count;
@@ -528,11 +542,51 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 				}
 			}
 		}
+		// A ByEdge layer that exactly equals the soft/hard state implied by the
+		// raw ByPolygon masks carries no extra explicit-edge information (our
+		// exporter derives ByEdge from the masks in this case). Do not turn such
+		// a layer into an "explicit override": the SG preview gives explicit
+		// edges priority, so SG group edits would silently stop affecting the
+		// normals. Only a ByEdge layer that genuinely differs from the masks (or
+		// a mesh without masks) is kept as explicit edge state.
+		bool derivedExplicitEdges = false;
+		if (hasExplicitSmoothing && hasRawFaceMasks && !inferEdgeState){
+			derivedExplicitEdges = true;
+			for (std::map<std::pair<uint32_t,uint32_t>, std::vector<FBXEdgeImport> >::const_iterator kv = edgeIncidents.begin(); kv != edgeIncidents.end(); ++kv){
+				bool storedSmooth = false;
+				std::map<std::pair<uint32_t,uint32_t>, size_t>::const_iterator ei = edgeMap.find(kv->first);
+				if (ei != edgeMap.end() && ei->second < mesh->edge_smoothing.count)
+					storedSmooth = mesh->edge_smoothing.data[ei->second] != 0;
+				bool expectedSmooth = true;
+				const std::vector<FBXEdgeImport> &inc = kv->second;
+				for (size_t i = 0; i < inc.size() && expectedSmooth; ++i)
+					for (size_t j = i + 1; j < inc.size(); ++j)
+						if ((inc[i].mask & inc[j].mask) == 0){ expectedSmooth = false; break; }
+				if (storedSmooth != expectedSmooth){ derivedExplicitEdges = false; break; }
+			}
+		}
+		if (derivedExplicitEdges){
+			// Drop the tentative creases written during the face loop and keep
+			// the SG masks authoritative for this mesh.
+			for (std::map<std::pair<uint32_t,uint32_t>, std::vector<FBXEdgeImport> >::const_iterator kv = edgeIncidents.begin(); kv != edgeIncidents.end(); ++kv)
+				for (size_t i = 0; i < kv->second.size(); ++i)
+					obj->SetFaceEdgeCrease(kv->second[i].face, kv->second[i].edge, 0.0f);
+			hasExplicitSmoothing = false;
+		}
+		bool hasEdgeState = hasExplicitSmoothing || inferEdgeState;
+		if (hasEdgeState){
+			obj->AllocUserData(ctx.edgeStateUid);
+			char enabled = 1;
+			obj->SetUserData(ctx.edgeStateUid, &enabled);
+			ctx.edgeStateExplicitCount++;
+		}else if (derivedExplicitEdges){
+			ctx.edgeStateDerivedCount++;
+		}
 		if (hasRawFaceMasks){
 			// Exact original masks have already been restored above. Do not infer
 			// extra hard edges from normals: that would overwrite SG semantics.
-			// If ByEdge was also present, its explicit creases were applied in the
-			// face loop and remain an independent override.
+			// If a genuinely explicit ByEdge layer was present, its creases were
+			// applied in the face loop and remain an independent override.
 		}else if (hasFaceSmoothing && !mqFaces.empty()){
 			// Boolean ByPolygon smoothing is only a fallback for original masks.
 			// If ByEdge also exists, it remains the authoritative edge relation.
@@ -630,6 +684,14 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 		for (const FBXPendingNormal &pn : pendingNormals)
 			obj->SetFaceVertexNormal(pn.face, pn.corner, MQOBJECT_NORMAL_FIX, pn.normal);
 		obj->UpdateNormal(); // notify MQ after fixed split normals are restored
+		if (!pendingNormals.empty() && ctx.authorNormalsUid > 0){
+			// Tell SmoothingGroup that these fixed normals are authored data, so
+			// its auto-adopt does not silently replace them with SG preview.
+			obj->AllocUserData(ctx.authorNormalsUid);
+			char enabled = 1;
+			obj->SetUserData(ctx.authorNormalsUid, &enabled);
+			ctx.authorNormalMeshCount++;
+		}
 		ctx.meshCount++;
 	}
 
@@ -692,6 +754,9 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 	ctx.edgeStateUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
 	if (ctx.edgeStateUid <= 0)
 		ctx.edgeStateUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME, 1);
+	ctx.authorNormalsUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+	if (ctx.authorNormalsUid <= 0)
+		ctx.authorNormalsUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME, 1);
 	ctx.sgMaskUid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
 	if (ctx.sgMaskUid <= 0)
 		ctx.sgMaskUid = doc->CreateFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME, sizeof(unsigned int));
@@ -711,10 +776,12 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 		for (size_t ni = 0; ni < scene->root_node->children.count; ni++)
 			ImportNode(ctx, scene->root_node->children.data[ni], 0);
 	}
-	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d",
+	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d edge_state_explicit=%d edge_state_derived=%d author_normal_meshes=%d",
 	       ctx.nodeCount, ctx.meshCount, doc->GetObjectCount(), (int)ctx.materials.size(),
 	       ctx.uvChannelCount, ctx.textureCount, ctx.sgIslandCount, ctx.sgFaceCount,
-	       ctx.rawMaskHitCount, ctx.rawMaskMissCount);
+	       ctx.rawMaskHitCount, ctx.rawMaskMissCount,
+	       ctx.edgeStateExplicitCount, ctx.edgeStateDerivedCount,
+	       ctx.authorNormalMeshCount);
 	ufbx_free_scene(scene);
 	return ctx.meshCount > 0 ? TRUE : FALSE;
 }

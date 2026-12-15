@@ -9019,7 +9019,9 @@ ufbxi_nodiscard ufbxi_noinline static int ufbxi_binary_parse_node(ufbxi_context 
 	ufbxi_check(name);
 	node->name_len = name_len;
 	node->name = name;
+#ifdef MQFBX_TRACE
 	if (depth == 0) fprintf(stderr, "TOPLEVEL node=%s offset=%llu end=%llu nvals=%u vlen=%llu\n", name, (unsigned long long)(ufbxi_get_read_offset(uc) - 13 - name_len), (unsigned long long)end_offset, num_values, (unsigned long long)values_len);
+#endif
 
 	uint64_t values_end_offset = ufbxi_get_read_offset(uc) + values_len;
 
@@ -9345,7 +9347,9 @@ ufbxi_nodiscard ufbxi_noinline static int ufbxi_binary_parse_node(ufbxi_context 
 			break;
 
 			default:
+#ifdef MQFBX_TRACE
 				fprintf(stderr, "BADTYPE node=%s byte=0x%02x offset=%llu\n", node->name, (unsigned char)type, (unsigned long long)ufbxi_get_read_offset(uc));
+#endif
 				ufbxi_fail("Bad value type");
 
 			}
@@ -11251,10 +11255,14 @@ ufbxi_nodiscard static int ufbxi_parse_toplevel_child_imp(ufbxi_context *uc, ufb
 
 ufbxi_nodiscard ufbxi_noinline static int ufbxi_parse_toplevel(ufbxi_context *uc, const char *name)
 {
+#ifdef MQFBX_TRACE
 	fprintf(stderr, "parse_toplevel(%s) parsed_to_end=%d\n", name, (int)uc->parsed_to_end);
+#endif
 	ufbxi_for(ufbxi_node, node, uc->top_nodes, uc->top_nodes_len) {
 		if (node->name == name) {
+#ifdef MQFBX_TRACE
 			fprintf(stderr, "  CACHE-HIT %s\n", name);
+#endif
 			uc->top_node = node;
 			uc->top_child_index = 0;
 			return 1;
@@ -11279,7 +11287,9 @@ ufbxi_nodiscard ufbxi_noinline static int ufbxi_parse_toplevel(ufbxi_context *uc
 
 		// Top-level node not found
 		if (end) {
+#ifdef MQFBX_TRACE
 			fprintf(stderr, "  REACHED-END looking-for=%s\n", name);
+#endif
 			uc->top_node = NULL;
 			uc->top_child_index = 0;
 			uc->parsed_to_end = true;
@@ -11303,7 +11313,9 @@ ufbxi_nodiscard ufbxi_noinline static int ufbxi_parse_toplevel(ufbxi_context *uc
 
 		// Return if we parsed the right one
 		if (node->name == name) {
+#ifdef MQFBX_TRACE
 			fprintf(stderr, "  MATCHED %s\n", name);
+#endif
 			uc->top_node = node;
 			uc->top_child_index = SIZE_MAX;
 			return 1;
