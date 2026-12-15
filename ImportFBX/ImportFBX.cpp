@@ -335,7 +335,7 @@ static int ImportMaterial(FBXImportContext &ctx, ufbx_material *mat)
 	if (found != ctx.materials.end()) return found->second;
 	MQMaterial m = MQ_CreateMaterial();
 	if (!m) return -1;
-	m->SetName(mat->name.data);
+	m->SetName(Utf8ToWide(mat->name.data).c_str());
 	ufbx_vec4 c = mat->pbr.base_color.value_vec4;
 	m->SetColor(MQColor(c.x, c.y, c.z));
 	m->SetAlpha(c.w);
@@ -391,7 +391,7 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 		for (size_t ci = 0; ci < node->children.count; ++ci) ImportNode(ctx, node->children.data[ci], depth + 1);
 		return;
 	}
-	obj->SetName(node->name.data);
+	obj->SetName(Utf8ToWide(node->name.data).c_str());
 	obj->SetDepth(depth);
 	obj->SetVisible(node->visible ? 15 : 0);
 
