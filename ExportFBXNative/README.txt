@@ -1,35 +1,67 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.4
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.7
 ==========================================================
 
-场景感知的 FBX 7.4 二进制导出器，不依赖 FBX SDK。
+不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
 
 【安装】
 将 ExportFBXNative.dll 复制到：
   %APPDATA%\tetraface\Metasequoia4_x64\Plugins\Export\
-目录不存在时自行新建。重启水杉后「文件 → 导出」列表出现
-「FBX Export (native)」。
+私有 UV 的保存恢复还需 SmoothingGroupIO.dll 到 Plugins\Station\。
+安装或替换 DLL 前请关闭水杉。
 
-【功能】
-- FBX 7.4 二进制（Kaydara 格式），Blender / Unity / UE / 3ds Max 均可导入
-- 完整场景层级与对象变换（TRS）
-- 单位声明修复（v2.2.1）：旧版顶点按米写出却声明厘米（UnitScaleFactor=1），
-  导入 DCC 后整体缩小 100 倍；现已修正为 UnitScaleFactor=100
-- 平滑组（v2.4）：网格带平滑组数据时按面写出 32 位组位掩码（ByPolygon），
-  3ds Max 导入后直接还原为 1–32 号平滑组；纯折痕网格回退 ByEdge 0/1
-  （Blender 锐边路径），与 SmoothingGroup 插件 v3.3+ 的「选择锐边」语义一致
-- 自定义法线（v2.4）：折痕 ∪ 平滑组的统一硬边规则烘焙为逐顶点拆边法线
-  （LayerElementNormal），与平滑组同时写出——任何支持自定义法线的软件
-  都能看到完全一致的硬边效果，Max 还额外拿到可编辑的平滑组
-- UV 层与贴图：Material / Texture / Video 节点及连接一并写出
-- 附带 validate_fbx.py：导出后结构自检（节点数、连接表、平滑/UV 层覆盖等）
+【导出预设】
+1. FBX 通用 / Blender 可编辑
+   - ByEdge 首层，供 Blender Sharp Edge 使用；
+   - 有原始 SG 时 ByPolygon 第二层；
+   - 有平滑数据时不写固定法线，避免遮蔽后续锐边编辑。
 
-【环境】
-- Metasequoia 4（建议 4.8+，实测 4.9.1）
-- Windows 64 位
+2. FBX Max 平滑组
+   - 仅写 ByPolygon / Direct 原始 32 位面 mask；
+   - 不写固定法线或独立 ByEdge；
+   - Max 导入时需启用 Smoothing Groups；
+   - Max 实机兼容性尚未验证。
+
+3. FBX 锁定外观
+   - 不写任何 Smoothing 层；
+   - 仅以 ByPolygonVertex + IndexToDirect 写当前 MQObjNormal 逐角法线；
+   - Max 应关闭 Smoothing Groups 并导入显式法线；
+   - Blender 应启用 Import Custom Normals；
+   - 按定义不交换可编辑 SG/锐边。
+
+【其他功能】
+- 对象名、层级、局部 TRS、空节点、面材质和多 UV；
+- 水杉原始顶点按世界坐标处理，导出时使用 GetGlobalInverseMatrix 转为节点局部坐标；
+- 世界法线使用全局矩阵的转置转为局部方向并归一化，避免非均匀缩放下重复或错误变换；
+- 显式折痕优先于 SG；原始 SG 与有效 ByEdge 分开保存；
+- 水杉一单位按一米处理，UnitScaleFactor=100，坐标不额外乘 100；
+- diffuse/alpha/bump 外部贴图引用和 UV 绑定；
+- Patch/Mirror/Lathe 使用既有临时 Freeze 路径，复杂拓扑另行检查。
+
+【v2.7 变换修复】
+v2.6 将已经是世界坐标的 MQ 原始顶点直接写入 FBX，同时又写节点 TRS，
+外部软件会再次应用节点矩阵，导致轮子等对象重复缩放、旋转和位移。
+v2.7 改为：FBX 局部顶点 = MQ 世界顶点 × GetGlobalInverseMatrix。
+节点局部 TRS 与父子层级继续保留，与 ImportFBX v1.9.3 的世界顶点／局部轴语义配套。
+
+【验证】
+三种预设的 FBX 7400 结构和水杉重开通过。
+Blender 4.2.3/5.3 的既有世界尺寸、锐边、UV、法线方向测试通过；Locked 自定义法线通过。
+双 UV、主 UV 名、贴图与 Base Color 在 MQO 保存重开后一致。
+
+v2.7 原生 UCtank 往返（FBX → 水杉 → FBX → 水杉）：
+- 通用、MaxSG、Locked 三种预设均恢复 116 个对象；
+- 每种预设检查 74713 个原始世界顶点，最大误差 5.46285593e-07；
+- 六个主要轮子的中心全部与原导入结果一致；
+- Locked 检查 297041 个逐角法线，最大误差 8.5600654e-08；
+- 总 failures=0；三个 FBX 的结构验证均 PASS，预设日志和文件哈希均不同。
+
+Max 尚未实机验证；不把结构检查或水杉往返当作 Max 通过。
+
+【范围】
+不包含贴图嵌入、骨骼、蒙皮、Morph、动画、相机或灯光。
 
 【源码】
-ExportFBXNative.cpp（单文件）+ build_x64_release.bat。
-需要官方 SDK（mqsdk491a）：设置环境变量 MQSDK 指向 SDK 目录，
-或修改脚本中的默认路径后运行，DLL 输出到 x64\Release\。
+ExportFBXNative.cpp + build_x64_release.bat + validate_fbx.py。
+按本机修改 SDK 与编译器路径后构建。
 
-Copyright: 本插件为独立开发；Metasequoia 及其 SDK 版权归 tetraface Inc. 所有。
+Metasequoia 及其 SDK 版权归 tetraface Inc. 所有。

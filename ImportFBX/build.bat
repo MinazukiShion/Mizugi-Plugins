@@ -1,10 +1,11 @@
 @echo off
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >NUL 2>&1
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+if errorlevel 1 exit /b 1
 if "%MQSDK%"=="" set "MQSDK=D:\Mizuho\mqsdk\mqsdk491a\mqsdk"
 set SDK=%MQSDK%
 cl /nologo /std:c++17 /EHsc /O2 /W3 /utf-8 /D "_WINDOWS" /LD ^
-  /I "%SDK%" /I "%~dp0" ^
+  /I "%SDK%" /I "%~dp0." ^
   "%~dp0ImportFBX.cpp" ^
   "%~dp0ufbx.c" ^
   "%SDK%\MQPlugin.cpp" ^
@@ -14,4 +15,6 @@ cl /nologo /std:c++17 /EHsc /O2 /W3 /utf-8 /D "_WINDOWS" /LD ^
   "%SDK%\MQSetting.cpp" ^
   /Fe"%~dp0ImportFBX.dll" ^
   /link /NOLOGO
-echo EXITCODE=%ERRORLEVEL%
+set BUILD_EXIT=%ERRORLEVEL%
+echo EXITCODE=%BUILD_EXIT%
+exit /b %BUILD_EXIT%

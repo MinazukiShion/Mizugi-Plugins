@@ -1,48 +1,35 @@
-SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.4
+SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.6
 =====================================================
-
-给水杉增加 3ds Max 式平滑组工作流（原版没有的功能）。
 
 【安装】
 将 SmoothingGroup.dll 复制到：
   %APPDATA%\tetraface\Metasequoia4_x64\Plugins\Command\
-将 SmoothingGroupIO.dll 复制到：
+将 SmoothingGroupIO.dll v1.3 复制到：
   %APPDATA%\tetraface\Metasequoia4_x64\Plugins\Station\
-两个目录不存在时可自行新建。SmoothingGroupIO 负责始终保存和恢复组数据，
-即使从未打开过平滑组面板也能正常工作。
-
-重启水杉后，命令面板最下方出现「平滑组」按钮（建模/建模图标模式下）。
-点击打开面板。
+两者应一起更新。
 
 【功能】
-- 32 组数字按钮：选中面 → 点组号归入该组；所有选中面已在该组时再点 = 移出
-- 所属组高亮：选中面涉及的组号显示「N●」
-- 工具内选择：左键=选择/取消，Shift=加选，Ctrl=减选，拖动=连续选择，
-  悬停=轮廓高亮；右键/中键仍是水杉原生视角操作
-- 按组选择 / 清除选中 / 全部清除
-- 自动分组：按面法线夹角自动划分（角度阈值可调），完成后自动上色预览。
-  v3.4 起改为"区域着色"式分配：互不共边的区域复用同一组号，大幅减少
-  组号消耗；32 组耗尽的区域保持未分组并报告数量
-- 选区分组（v3.4 新增）：只对当前选中的面做自动分组，选区外的面和组
-  数据保持不动；自动避开选区边界外相邻面已占用的组号，边界边不会被
-  意外平滑
-- 按组上色 / 清除颜色：六色循环预览（顶点色通道，材质开关自动处理）
-- 法线预览：自带法线（原生自动）/ 平滑组 / 组合；仅共点不共边的面不会错误平滑
-- 锐边工具（v3.3 起与 FBX 导出语义统一）：
-  选择锐边 = 折痕标记 ∪ 平滑组判定，选中结果与 ExportFBXNative 导出的硬边一致；
-  标记/清除折痕为显式硬边覆盖，叠加在平滑组之上；按折痕分组不变
-- 导出 OBJ：按所选模式现算法线写出（v/vn/f）
-- 持久化：组数据和显式边状态标志随 .mqo/.mqoz 保存（插件 XML 段），重开自动恢复
+- 32 组归入/移出、所属组高亮、按组选择、按组上色；
+- 工具内面选择：左键切换、Shift 加选、Ctrl 减选、拖动连续选择；
+- 自动分组与选区分组，支持冲突处理和 32 组溢出提示；
+- 法线预览：自带、SG、组合、显式边；
+- 显式边状态优先于 SG；“清除覆盖”可恢复 SG 判定；
+- 锐边选择、标记/清除折痕、按折痕分组；
+- OBJ 自带法线模式直接读取 MQObjNormal 当前逐角法线；
+- OBJ 保留对象名、主 UV、原始 SG mask 和旧版水杉边编号；
+- 原始 mask 与标准 OBJ s 的近似拓扑表达分离。
 
-【环境】
-- Metasequoia 4（建议 4.8+，实测 4.9.1）
-- Windows 64 位
-- 界面为简体中文；建议水杉环境设置的字体设为「微软雅黑」以正确显示
+【持久化】
+新文件由 SmoothingGroupIO（E2）独占写入 SG、EdgeState、PrimaryUV、PrivateUV。
+主插件保留旧 E1 文件读取路径；E1/E2 同时存在时 E2 对应字段优先。
+SG 全零但已分配的数据也会保存；非法十六进制负载安全回退并记录日志。
+
+【验证】
+已实测三个不同的逐角固定法线经 BUILTIN OBJ 导出精确保留，且不输出标准 s 行。
+SG 和 crease 数值在保存、完全关闭水杉、重开后保持一致。
 
 【源码】
-SmoothingGroup.cpp（单文件）+ build.bat。
-使用官方 SDK（mqsdk491a）+ MSVC 编译：
-  build.bat 中的 vcvars64.bat 路径与 SDK 路径按本机修改后运行即可。
-构建脚本会把 DLL 输出到当前目录。
+SmoothingGroup.cpp + SmoothingGroupIO.cpp + build.bat + build_io.bat。
+SmoothingGroup 需要 MQ3DLib.cpp；按本机修改 SDK 和编译器路径后构建。
 
-Copyright: 本插件为独立开发；Metasequoia 及其 SDK 版权归 tetraface Inc. 所有。
+Metasequoia 及其 SDK 版权归 tetraface Inc. 所有。

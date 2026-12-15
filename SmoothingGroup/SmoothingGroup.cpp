@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.4
+//   SmoothingGroup for Metasequoia  v3.9
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -8,9 +8,9 @@
 //       - Select By SG / Clear All / Auto Smooth + threshold
 //       - crease-based normal preview (compatible with native smoothing)
 //       - OBJ export with the chosen mode
-//     Tool-internal face selection: LMB toggle / Shift add / Ctrl deselect,
+//     Native selection: LMB single / Shift add / Ctrl remove, area selection,
 //     RMB stays view-rotate (Metasequoia convention).
-//     Group data persists in the document file via the plugin XML element.
+//     Legacy E1 XML is read for compatibility; new persistence is handled by SmoothingGroupIO (E2).
 //
 //---------------------------------------------------------------------------
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +18,7 @@
 #include <commdlg.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <string>
 #include <vector>
@@ -26,6 +27,9 @@
 #include <algorithm>
 #include "MQBasePlugin.h"
 #include "MQWidget.h"
+#include "MQ3DLib.h"
+#include "MQSelectOperation.h"
+#include "MizugiNativeSelection.h"
 
 HINSTANCE g_hInstance;
 
@@ -33,15 +37,18 @@ HINSTANCE g_hInstance;
 #define SG_PLUGIN  0x7C49A2E1
 #define SG_UDATA_NAME "sgmask"
 #define SG_EDGE_STATE_NAME "edge_state"
+#define SG_E2_MASK_MARKER "sg_e2_mask_present"
+#define SG_E2_EDGE_MARKER "sg_e2_edge_present"
 #define SG_MAX_GROUP 32
 
 #define SG_NORMAL_BUILTIN 0
 #define SG_NORMAL_SG      1
 #define SG_NORMAL_BOTH    2
+#define SG_NORMAL_EXPLICIT 3
 
 static void SGLog(const char *fmt, ...)
 {
-	FILE *fp = fopen("D:\Mizuho\sg_debug.log", "a");
+	FILE *fp = fopen("D:\\Mizuho\\sg_debug.log", "a");
 	if (!fp) return;
 	va_list ap;
 	va_start(ap, fmt);
@@ -64,11 +71,15 @@ public:
 	virtual BOOL Initialize();
 	virtual void Exit();
 	virtual BOOL Activate(MQDocument doc, BOOL flag);
+	virtual BOOL IsActivated(MQDocument) { return m_Active ? TRUE : FALSE; }
 
 	virtual void OnNewDocument(MQDocument doc, const char *filename, NEW_DOCUMENT_PARAM& param);
 	virtual void OnEndDocument(MQDocument doc);
-	virtual void OnSaveDocument(MQDocument doc, const char *filename, SAVE_DOCUMENT_PARAM& param);
 	virtual void OnObjectSelected(MQDocument doc);
+	virtual void OnObjectModified(MQDocument doc);
+	virtual void OnUpdateObjectList(MQDocument doc);
+	virtual BOOL OnUndo(MQDocument doc, int undo_state);
+	virtual BOOL OnRedo(MQDocument doc, int redo_state);
 
 	virtual BOOL OnLeftButtonDown(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state);
 	virtual BOOL OnLeftButtonMove(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state);
@@ -92,30 +103,87 @@ public:
 	void ClearGroup(MQDocument doc, bool selectedOnly);
 	void SelectByGroup(MQDocument doc, int group);
 	void AutoGroup(MQDocument doc, float angleDeg, bool selectedOnly);
-	void Colorize(MQDocument doc, bool enable, const std::vector<char>* onlyObjs = nullptr);
-	void CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs = nullptr);
+	void Colorize(MQDocument doc, bool enable, const std::vector<char>* onlyObjs = nullptr, bool redraw = true);
+	void CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs = nullptr, bool redraw = true);
 	void SelectSharpEdges(MQDocument doc, bool byAngle, float angleDeg);
 	void SetCreaseSelected(MQDocument doc, bool mark);
+	void ClearEdgeOverride(MQDocument doc);
 	void GroupByCrease(MQDocument doc);
 	void ExportOBJ(MQDocument doc, int mode, float angleDeg);
+	bool WriteOBJ(MQDocument doc, int mode, float angleDeg, const wchar_t *path);
 	void RefreshGroupList();
 
+	struct ColorObjectBackup {
+		bool captured = false;
+		UINT objectUid = 0;
+		std::vector<UINT> faceUids;
+		std::vector<int> offsets;
+		std::vector<DWORD> colors;
+	};
+	void CaptureColorObject(MQDocument doc, int oi, MQObject obj);
+	void ResetColorState();
+	void MarkPreviewDirty(MQDocument doc, bool wholeScene);
+	void FlushPreview(MQDocument doc);
 	int m_UserDataID;
+	MQDocument m_UserDataDoc = NULL;
 	float m_Angle;
 	int m_PreviewMode = -1;  // -1 = 原生，其余见 SG_NORMAL_*
 	bool m_ColorEnabled = false;
+	bool m_Active = false;
 	std::vector<char> m_ObjDirty;
 	MQDocument m_Doc;
+	MQDocument m_ColorStateDoc = NULL;
+	std::vector<int> m_ColorMaterialModes;
+	std::map<UINT, ColorObjectBackup> m_ColorObjects;
+	MQDocument m_PreviewMaterialDoc = NULL;
+	int m_PreviewMaterialIndex = -1;
+	bool m_InternalEdit = false;
+	bool m_PreviewDirty = false;
+	bool m_PreviewAllObjects = false;
+	UINT m_PreviewObjectUID = 0;
+	DWORD m_PreviewModifiedTick = 0;
+	std::vector<UINT> m_KnownObjectUIDs;
 	SGWindow *m_Window;
 
 	int m_HoverObject, m_HoverFace;
 	int m_DragObject, m_DragFace;
-	int m_DragMode;  // 0=toggle 1=add 2=remove
+	int m_DragMode;  // 0=single/add 1=add 2=remove
 	bool m_ListDirty = false;
 	bool m_SelDirty = false;
+	MQSelectOperation m_SelectOperation;
+	int m_NativeMode = 0;
+	int m_RouteObject = -1;
+	int m_RouteFace = -1;
+	bool m_BrushActive = false;
+	MizugiNative::Options m_NativeOptions;
+
+	struct BrushCacheEntry {
+		int object;
+		int face;
+		MQPoint screen;
+	};
+	std::vector<BrushCacheEntry> m_BrushCache;
+	bool m_BrushCacheValid = false;
+	MQDocument m_BrushCacheDoc = NULL;
+	MQScene m_BrushCacheScene = NULL;
+	bool m_BrushCacheCurrentOnly = false;
+	bool m_BrushCacheFrontOnly = false;
+	int m_BrushCacheCurrent = -1;
+	float m_BrushView[16] = {0};
+	float m_BrushProj[16] = {0};
+	DWORD m_BrushLastApply = 0;
+	DWORD m_BrushGestureStart = 0;
+	int m_BrushQueries = 0;
+	int m_BrushBuilds = 0;
+	int m_BrushChanged = 0;
+	void ClearBrushCache();
+	void ApplyBrush(MQDocument doc, MQScene scene, POINT pt, bool ctrl);
 
 	bool HitFace(MQScene scene, POINT pt, int& outObj, int& outFace);
+	bool HitNative(MQScene scene, POINT pt, int& outObj, int& outFace, int& outLine);
+	int ApplyNativeFaces(MQDocument doc, const std::vector<MizugiNative::Face>& faces, bool ctrl, bool clear);
 	void ToggleFace(MQDocument doc, int oi, int fi, int mode);
+	void ApplyAreaSelection(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state);
 };
 
 //---------------------------------------------------------------------------
@@ -156,10 +224,13 @@ struct ObjInfo {
 	std::vector< std::vector<int> > fverts;
 	std::vector< std::vector<float> > fnorm;
 	std::vector<unsigned int> fmask;
-	std::map<unsigned long long, std::vector< std::pair<int,int> > > edgeFaces; // edge -> [(face, edgeIdx)]
+	bool hasSGData = false;
+	std::map<unsigned long long, std::vector< std::pair<int,int> > > edgeFaces;
+	std::map<unsigned long long, bool> edgeSharp;
+	bool explicitEdges = false;
 };
 
-static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info)
+static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info, int edgeUid = -1)
 {
 	int nf = obj->GetFaceCount();
 	info.fverts.resize(nf);
@@ -171,13 +242,25 @@ static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info)
 		info.fverts[fi].resize(nv);
 		obj->GetFacePointArray(fi, info.fverts[fi].data());
 		FaceNormal(obj, fi, info.fverts[fi], info.fnorm[fi].data());
-		if (uid > 0) obj->GetFaceUserData(uid, fi, &info.fmask[fi]);
+		if (uid > 0 && obj->GetFaceUserData(uid, fi, &info.fmask[fi])) info.hasSGData = true;
 		for (int i = 0; i < nv; i++){
 			int a = info.fverts[fi][i], b = info.fverts[fi][(i + 1) % nv];
 			unsigned long long key = a < b ?
 				((unsigned long long)a << 32 | (unsigned)b) :
 				((unsigned long long)b << 32 | (unsigned)a);
 			info.edgeFaces[key].push_back(std::make_pair(fi, i));
+		}
+	}
+	if (edgeUid > 0){
+		char enabled = 0;
+		info.explicitEdges = obj->GetUserData(edgeUid, &enabled) && enabled;
+	}
+	if (info.explicitEdges){
+		for (const auto &kv : info.edgeFaces){
+			bool sharp = false;
+			for (const auto &fc : kv.second)
+				if (obj->GetFaceEdgeCrease(fc.first, fc.second) >= 0.5f){ sharp = true; break; }
+			info.edgeSharp[kv.first] = sharp;
 		}
 	}
 }
@@ -188,7 +271,7 @@ static unsigned long long EdgeKey(int a, int b)
 	             : ((unsigned long long)b << 32 | (unsigned)a);
 }
 
-static bool FacesShareEdgeAtVertex(const ObjInfo& info, int f1, int f2, int vertex)
+static bool SharedEdgeKeyAtVertex(const ObjInfo& info, int f1, int f2, int vertex, unsigned long long &sharedKey)
 {
 	int nv = (int)info.fverts[f1].size();
 	for (int i = 0; i < nv; i++){
@@ -197,18 +280,25 @@ static bool FacesShareEdgeAtVertex(const ObjInfo& info, int f1, int f2, int vert
 		auto it = info.edgeFaces.find(EdgeKey(a, b));
 		if (it == info.edgeFaces.end()) continue;
 		for (const auto &fc : it->second)
-			if (fc.first == f2) return true;
+			if (fc.first == f2){ sharedKey = it->first; return true; }
 	}
 	return false;
 }
 
-static bool SmoothPair(const ObjInfo& info, int f1, int f2, int mode, float cosT)
+static bool SmoothPair(const ObjInfo& info, int f1, int f2, int vertex, int mode, float cosT)
 {
 	if (f1 == f2) return true;
 	float d = info.fnorm[f1][0] * info.fnorm[f2][0]
 	        + info.fnorm[f1][1] * info.fnorm[f2][1]
 	        + info.fnorm[f1][2] * info.fnorm[f2][2];
 	if (mode == SG_NORMAL_BUILTIN) return d >= cosT;
+	unsigned long long key = 0;
+	if (info.explicitEdges && SharedEdgeKeyAtVertex(info, f1, f2, vertex, key)){
+		auto sharp = info.edgeSharp.find(key);
+		// Explicit edge mode is a complete override: both forced-soft and
+		// forced-hard states supersede the SG mask relationship.
+		if (sharp != info.edgeSharp.end()) return !sharp->second;
+	}
 	if ((info.fmask[f1] & info.fmask[f2]) == 0) return false;
 	return mode != SG_NORMAL_BOTH || d >= cosT;
 }
@@ -242,8 +332,9 @@ static std::vector<MQPoint> ComputeCornerNormals(const ObjInfo& info, int mode, 
 				acc[2] += info.fnorm[f][2];
 				for (int f2 : candidates){
 					if (visited[f2] == visitToken) continue;
-					if (!FacesShareEdgeAtVertex(info, f, f2, vertex)) continue;
-					if (!SmoothPair(info, f, f2, mode, cosT)) continue;
+					unsigned long long sharedKey = 0;
+					if (!SharedEdgeKeyAtVertex(info, f, f2, vertex, sharedKey)) continue;
+					if (!SmoothPair(info, f, f2, vertex, mode, cosT)) continue;
 					visited[f2] = visitToken;
 					stack.push_back(f2);
 				}
@@ -254,6 +345,39 @@ static std::vector<MQPoint> ComputeCornerNormals(const ObjInfo& info, int mode, 
 			else
 				result[offsets[fi] + i] = MQPoint(info.fnorm[fi][0], info.fnorm[fi][1], info.fnorm[fi][2]);
 		}
+	}
+	return result;
+}
+
+// Standard OBJ has one smoothing-group label per face. Encode connected
+// smooth components from the effective edge relation; keep original masks
+// separately in mq_sg_mask because overlapping masks are not representable
+// losslessly by OBJ's single integer label.
+static std::vector<int> BuildOBJFaceSmoothing(const ObjInfo &info, int mode, float cosT)
+{
+	const int nf = (int)info.fverts.size();
+	std::vector<int> parent(nf), rank(nf, 0), result(nf, 0);
+	for (int i = 0; i < nf; ++i) parent[i] = i;
+	auto root = [&](int x) { while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+	for (const auto &kv : info.edgeFaces){
+		const auto &inc = kv.second;
+		for (size_t i = 0; i < inc.size(); ++i) for (size_t j = i + 1; j < inc.size(); ++j){
+			int a = inc[i].first, b = inc[j].first;
+			if (a == b || info.fverts[a].empty() || info.fverts[b].empty()) continue;
+			int vertex = info.fverts[a][inc[i].second];
+			if (!SmoothPair(info, a, b, vertex, mode, cosT)) continue;
+			int ra = root(a), rb = root(b); if (ra == rb) continue;
+			if (rank[ra] < rank[rb]) std::swap(ra, rb); parent[rb] = ra; if (rank[ra] == rank[rb]) rank[ra]++;
+		}
+	}
+	std::map<int, int> componentSize;
+	for (int i = 0; i < nf; ++i) if (!info.fverts[i].empty()) componentSize[root(i)]++;
+	std::map<int, int> componentId; int nextId = 1;
+	for (int i = 0; i < nf; ++i){
+		if (info.fverts[i].empty()) continue;
+		int r = root(i); if (componentSize[r] < 2) continue;
+		auto it = componentId.find(r); if (it == componentId.end()) it = componentId.insert(std::make_pair(r, nextId++)).first;
+		result[i] = it->second;
 	}
 	return result;
 }
@@ -272,6 +396,39 @@ public:
 		frame->SetOutSpace(0.2);
 
 		CreateLabel(frame, L"平滑组（选中面后点组号指定）");
+		CreateLabel(frame, L"原生选择");
+		const wchar_t *nativeNames[8] = {L"通常", L"接合面", L"带状", L"连续边", L"扩展", L"路径", L"现物指定", L"刷选"};
+		const wchar_t *nativeIcons[8] = {L"select_normal.svg", L"select_join.svg", L"select_belt.svg", L"select_edgeloop.svg", L"select_grow.svg", L"select_route.svg", L"select_curobj.svg", L"select_brush.svg"};
+		for (int nativeRowIndex = 0; nativeRowIndex < 2; nativeRowIndex++){
+			MQFrame *nativeRow = CreateHorizontalFrame(frame);
+			nativeRow->SetUniformSize(true);
+			for (int col = 0; col < 4; col++){
+				int index = nativeRowIndex * 4 + col;
+				m_NativeButtons[index] = CreateButton(nativeRow, nativeNames[index]);
+				m_NativeButtons[index]->SetSystemSVGFile(nativeIcons[index]);
+				m_NativeButtons[index]->SetImagePosition(MQButton::IMAGE_LEFT);
+				m_NativeButtons[index]->AddClickEvent(this, &SGWindow::OnNativeMode);
+				if (index == 0) m_NativeButtons[index]->SetDown(true);
+			}
+		}
+		MQFrame *nativeChecks = CreateHorizontalFrame(frame);
+		m_SameMaterial = CreateCheckBox(nativeChecks, L"同材质");
+		m_SameMaterial->AddChangedEvent(this, &SGWindow::OnNativeOptions);
+		m_AlongCrease = CreateCheckBox(nativeChecks, L"路径沿折痕");
+		m_AlongCrease->AddChangedEvent(this, &SGWindow::OnNativeOptions);
+		MQFrame *nativeValues = CreateHorizontalFrame(frame);
+		CreateLabel(nativeValues, L"角度");
+		m_JoinAngle = CreateSpinBox(nativeValues);
+		m_JoinAngle->SetMin(0);
+		m_JoinAngle->SetMax(90);
+		m_JoinAngle->SetPosition(0);
+		m_JoinAngle->AddChangedEvent(this, &SGWindow::OnNativeOptions);
+		CreateLabel(nativeValues, L"刷选半径");
+		m_BrushRadius = CreateSpinBox(nativeValues);
+		m_BrushRadius->SetMin(4);
+		m_BrushRadius->SetMax(128);
+		m_BrushRadius->SetPosition(24);
+		m_BrushRadius->AddChangedEvent(this, &SGWindow::OnNativeOptions);
 		for (int row = 0; row < 4; row++){
 			MQFrame *hf = CreateHorizontalFrame(frame);
 			hf->SetUniformSize(true);
@@ -305,9 +462,10 @@ public:
 
 		CreateLabel(frame, L"法线预览（折痕方式）");
 		MQFrame *row6 = CreateHorizontalFrame(frame);
-		m_BtnNrmBuiltin = CreateButton(row6, L"自带法线");
-		m_BtnNrmSG      = CreateButton(row6, L"平滑组");
-		m_BtnNrmBoth    = CreateButton(row6, L"组合");
+		m_BtnNrmBuiltin  = CreateButton(row6, L"自带法线");
+		m_BtnNrmSG       = CreateButton(row6, L"平滑组");
+		m_BtnNrmBoth     = CreateButton(row6, L"组合");
+		m_BtnNrmExplicit = CreateButton(row6, L"显式");
 
 		CreateLabel(frame, L"锐边工具");
 		MQFrame *rowE = CreateHorizontalFrame(frame);
@@ -315,6 +473,8 @@ public:
 		m_BtnCreaseSet   = CreateButton(rowE, L"标记折痕");
 		m_BtnCreaseClr   = CreateButton(rowE, L"清除折痕");
 		m_BtnGroupCrease = CreateButton(rowE, L"按折痕分组");
+		MQFrame *rowE2 = CreateHorizontalFrame(frame);
+		m_BtnEdgeOverrideClr = CreateButton(rowE2, L"清除覆盖（恢复 SG）");
 
 		MQFrame *row7 = CreateHorizontalFrame(frame);
 		m_ExportMode = CreateComboBox(row7);
@@ -334,11 +494,13 @@ public:
 		m_BtnNrmBuiltin->AddClickEvent(this, &SGWindow::OnNrmBuiltin);
 		m_BtnNrmSG->AddClickEvent(this, &SGWindow::OnNrmSG);
 		m_BtnNrmBoth->AddClickEvent(this, &SGWindow::OnNrmBoth);
+		m_BtnNrmExplicit->AddClickEvent(this, &SGWindow::OnNrmExplicit);
 		m_BtnExport->AddClickEvent(this, &SGWindow::OnExport);
 		m_BtnSharpSel->AddClickEvent(this, &SGWindow::OnSharpSel);
 		m_BtnCreaseSet->AddClickEvent(this, &SGWindow::OnCreaseSet);
 		m_BtnCreaseClr->AddClickEvent(this, &SGWindow::OnCreaseClr);
 		m_BtnGroupCrease->AddClickEvent(this, &SGWindow::OnGroupCrease);
+		m_BtnEdgeOverrideClr->AddClickEvent(this, &SGWindow::OnEdgeOverrideClr);
 	}
 
 	SmoothingGroupPlugin *m_Plugin;
@@ -348,8 +510,11 @@ public:
 	MQComboBox *m_ExportMode;
 	MQButton *m_BtnSelect, *m_BtnClearSel, *m_BtnClearAll, *m_BtnAuto, *m_BtnAutoSel;
 	MQButton *m_BtnColor, *m_BtnUncolor;
-	MQButton *m_BtnNrmBuiltin, *m_BtnNrmSG, *m_BtnNrmBoth, *m_BtnExport;
-	MQButton *m_BtnSharpSel, *m_BtnCreaseSet, *m_BtnCreaseClr, *m_BtnGroupCrease;
+	MQButton *m_BtnNrmBuiltin, *m_BtnNrmSG, *m_BtnNrmBoth, *m_BtnNrmExplicit, *m_BtnExport;
+	MQButton *m_BtnSharpSel, *m_BtnCreaseSet, *m_BtnCreaseClr, *m_BtnGroupCrease, *m_BtnEdgeOverrideClr;
+	MQButton *m_NativeButtons[8];
+	MQCheckBox *m_SameMaterial, *m_AlongCrease;
+	MQSpinBox *m_JoinAngle, *m_BrushRadius;
 
 	BOOL OnGroup(MQWidgetBase *s, MQDocument doc)
 	{
@@ -368,6 +533,29 @@ public:
 		m_Plugin->m_Angle = (float)m_AngleSpin->GetPosition();
 		return TRUE;
 	}
+	BOOL OnNativeMode(MQWidgetBase *s, MQDocument doc)
+	{
+		for (int i = 0; i < 8; i++){
+			if (m_NativeButtons[i] == s){
+				m_Plugin->m_NativeMode = i;
+				m_Plugin->m_RouteObject = -1;
+				m_Plugin->m_RouteFace = -1;
+				m_Plugin->m_BrushActive = false;
+				m_Plugin->ClearBrushCache();
+				for (int j = 0; j < 8; j++) m_NativeButtons[j]->SetDown(i == j);
+				return TRUE;
+			}
+		}
+		return TRUE;
+	}
+	BOOL OnNativeOptions(MQWidgetBase *s, MQDocument doc)
+	{
+		m_Plugin->m_NativeOptions.sameMaterial = m_SameMaterial->GetChecked();
+		m_Plugin->m_NativeOptions.alongCrease = m_AlongCrease->GetChecked();
+		m_Plugin->m_NativeOptions.joinAngle = (float)m_JoinAngle->GetPosition();
+		m_Plugin->m_NativeOptions.brushRadius = (float)m_BrushRadius->GetPosition();
+		return TRUE;
+	}
 	BOOL OnSelect(MQWidgetBase *s, MQDocument doc)  { SGLog("BTN select t=%u", GetTickCount()); m_Plugin->SelectByGroup(doc, CurrentGroup()); return TRUE; }
 	BOOL OnClearSel(MQWidgetBase *s, MQDocument doc){ m_Plugin->ClearGroup(doc, true);  return TRUE; }
 	BOOL OnClearAll(MQWidgetBase *s, MQDocument doc){ m_Plugin->ClearGroup(doc, false); return TRUE; }
@@ -378,11 +566,13 @@ public:
 	BOOL OnNrmBuiltin(MQWidgetBase *s, MQDocument doc) { m_Plugin->m_PreviewMode = SG_NORMAL_BUILTIN; m_Plugin->CreasePreview(doc, SG_NORMAL_BUILTIN, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnNrmSG(MQWidgetBase *s, MQDocument doc)      { m_Plugin->m_PreviewMode = SG_NORMAL_SG; m_Plugin->CreasePreview(doc, SG_NORMAL_SG, m_Plugin->m_Angle);      return TRUE; }
 	BOOL OnNrmBoth(MQWidgetBase *s, MQDocument doc)    { m_Plugin->m_PreviewMode = SG_NORMAL_BOTH; m_Plugin->CreasePreview(doc, SG_NORMAL_BOTH, m_Plugin->m_Angle);    return TRUE; }
+	BOOL OnNrmExplicit(MQWidgetBase *s, MQDocument doc){ m_Plugin->m_PreviewMode = SG_NORMAL_EXPLICIT; m_Plugin->CreasePreview(doc, SG_NORMAL_EXPLICIT, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnExport(MQWidgetBase *s, MQDocument doc)     { m_Plugin->ExportOBJ(doc, m_ExportMode->GetCurrentIndex(), m_Plugin->m_Angle); return TRUE; }
 	BOOL OnSharpSel(MQWidgetBase *s, MQDocument doc)   { m_Plugin->SelectSharpEdges(doc, false, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnCreaseSet(MQWidgetBase *s, MQDocument doc)  { m_Plugin->SetCreaseSelected(doc, true); return TRUE; }
 	BOOL OnCreaseClr(MQWidgetBase *s, MQDocument doc)  { m_Plugin->SetCreaseSelected(doc, false); return TRUE; }
 	BOOL OnGroupCrease(MQWidgetBase *s, MQDocument doc){ m_Plugin->GroupByCrease(doc); return TRUE; }
+	BOOL OnEdgeOverrideClr(MQWidgetBase *s, MQDocument doc){ m_Plugin->ClearEdgeOverride(doc); return TRUE; }
 
 	int CurrentGroup()
 	{
@@ -410,7 +600,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.4";
+	return "Smoothing Group v3.9";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -425,6 +615,9 @@ BOOL SmoothingGroupPlugin::Initialize()
 
 void SmoothingGroupPlugin::Exit()
 {
+	m_Active = false;
+	ClearBrushCache();
+	ResetColorState();
 	delete m_Window;
 	m_Window = NULL;
 }
@@ -432,37 +625,51 @@ void SmoothingGroupPlugin::Exit()
 BOOL SmoothingGroupPlugin::Activate(MQDocument doc, BOOL flag)
 {
 	SGLog("Activate flag=%d t=%u", flag, GetTickCount());
+	m_Active = flag ? true : false;
+	m_RouteObject = -1;
+	m_RouteFace = -1;
+	m_BrushActive = false;
+	ClearBrushCache();
+	m_PreviewDirty = false;
+	m_PreviewAllObjects = false;
+	m_PreviewObjectUID = 0;
+	m_KnownObjectUIDs.clear();
 	if (flag){
 		m_Doc = doc;
 		EnsureUserData(doc);
-		if (m_Window == NULL){
-			SGLog("creating SGWindow...");
-			m_Window = new SGWindow(MQWindow::GetSystemWidgetID(MQSystemWidget::OptionPanel), this);
-			SGLog("SGWindow=%p", (void*)m_Window);
-			m_Window->SetTitle(L"平滑组");
-			POINT size = m_Window->GetJustSize();
-			m_Window->SetWidth(size.x);
-			m_Window->SetHeight(size.y);
-		}
+		delete m_Window;
+		SGLog("creating SGWindow...");
+		m_Window = new SGWindow(MQWindow::GetSystemWidgetID(MQSystemWidget::OptionPanel), this);
+		SGLog("SGWindow=%p", (void*)m_Window);
+		m_Window->SetTitle(L"平滑组");
+		POINT size = m_Window->GetJustSize();
+		m_Window->SetWidth(size.x);
+		m_Window->SetHeight(size.y);
 		m_Window->SetVisible(true);
-		SetStatusString(L"工具内选择：左键=选择/取消，Shift=加选，Ctrl=减选；点组号指定");
+		ApplyLayoutToOptionPanel();
+		SetStatusString(L"左键单选｜Shift追加｜Ctrl移除｜空白拖出矩形/套索｜右键旋转");
 		RefreshGroupList();
 	}else{
+		m_SelectOperation.Clear();
+		m_DragObject = m_DragFace = -1;
 		// 宿主在停用时可能销毁 OptionPanel 子窗口，必须置空防野指针
 		delete m_Window;
 		m_Window = NULL;
+		m_Doc = NULL;
 	}
-	return TRUE;
+	return flag;
 }
 
 int SmoothingGroupPlugin::EnsureUserData(MQDocument doc)
 {
-	if (m_UserDataID <= 0){
-		m_UserDataID = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
-	}
-	if (m_UserDataID <= 0){
+	// 用户数据 ID 是文档作用域；每次操作先解析当前文档，避免跨文档复用。
+	int found = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
+	if (found > 0){
+		m_UserDataID = found;
+	}else if (m_UserDataDoc != doc || m_UserDataID <= 0){
 		m_UserDataID = doc->CreateFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME, sizeof(unsigned int));
 	}
+	m_UserDataDoc = doc;
 	return m_UserDataID;
 }
 
@@ -474,10 +681,11 @@ bool SmoothingGroupPlugin::FaceSelected(MQDocument doc, int oi, MQObject obj, in
 
 void SmoothingGroupPlugin::RefreshGroupList()
 {
-	DWORD t0 = GetTickCount();
 	if (m_Window == NULL) return;
 	MQDocument doc = m_Doc;
-	if (doc == NULL || m_UserDataID <= 0) return;
+	if (doc == NULL) return;
+	int uid = EnsureUserData(doc);
+	if (uid <= 0) return;
 	int counts[SG_MAX_GROUP] = {0};
 	int numObj = doc->GetObjectCount();
 	for (int oi = 0; oi < numObj; oi++){
@@ -488,7 +696,7 @@ void SmoothingGroupPlugin::RefreshGroupList()
 			if (obj->GetFacePointCount(fi) == 0) continue;
 			if (!FaceSelected(doc, oi, obj, fi)) continue;
 			unsigned int mask = 0;
-			obj->GetFaceUserData(m_UserDataID, fi, &mask);
+			obj->GetFaceUserData(uid, fi, &mask);
 			for (int g = 0; g < SG_MAX_GROUP; g++)
 				if (mask & (1u << g)) counts[g]++;
 		}
@@ -497,15 +705,100 @@ void SmoothingGroupPlugin::RefreshGroupList()
 		wchar_t buf[16];
 		if (counts[g] > 0) swprintf(buf, 16, L"%d●", g + 1);
 		else               swprintf(buf, 16, L"%d", g + 1);
-		m_Window->m_BtnGroup[g]->SetText(buf);
+		if (m_Window->m_BtnGroup[g]->GetText() != buf) m_Window->m_BtnGroup[g]->SetText(buf);
 	}
-	SGLog("RefreshGroupList took %u ms", GetTickCount() - t0);
 }
 
 void SmoothingGroupPlugin::OnObjectSelected(MQDocument doc)
 {
 	m_Doc = doc;
 	m_SelDirty = true;  // 防抖：事件再多也只在下一帧刷新一次
+}
+
+void SmoothingGroupPlugin::MarkPreviewDirty(MQDocument doc, bool wholeScene)
+{
+	if (doc == NULL || m_InternalEdit) return;
+	m_Doc = doc;
+	m_SelDirty = true;
+	UINT objectUID = 0;
+	if (!wholeScene){
+		MQObject current = doc->GetObject(doc->GetCurrentObjectIndex());
+		if (current != NULL) objectUID = current->GetUniqueID();
+	}
+	if (wholeScene || objectUID == 0 ||
+		(m_PreviewDirty && !m_PreviewAllObjects && m_PreviewObjectUID != objectUID)){
+		m_PreviewAllObjects = true;
+		m_PreviewObjectUID = 0;
+	}else if (!m_PreviewAllObjects){
+		m_PreviewObjectUID = objectUID;
+	}
+	m_PreviewDirty = true;
+	m_PreviewModifiedTick = GetTickCount();
+	ClearBrushCache();
+}
+
+void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
+{
+	if (doc == NULL || !m_PreviewDirty || m_InternalEdit) return;
+	if (GetTickCount() - m_PreviewModifiedTick < 60) return;
+
+	std::vector<char> onlyObjs;
+	const std::vector<char> *filter = NULL;
+	if (!m_PreviewAllObjects && m_PreviewObjectUID != 0){
+		onlyObjs.resize((size_t)doc->GetObjectCount(), 0);
+		for (int oi = 0; oi < doc->GetObjectCount(); oi++){
+			MQObject obj = doc->GetObject(oi);
+			if (obj != NULL && obj->GetUniqueID() == m_PreviewObjectUID){
+				onlyObjs[(size_t)oi] = 1;
+				filter = &onlyObjs;
+				break;
+			}
+		}
+	}
+	m_PreviewDirty = false;
+	m_PreviewAllObjects = false;
+	m_PreviewObjectUID = 0;
+	bool redraw = false;
+	if (m_ColorEnabled){
+		Colorize(doc, true, filter, false);
+		redraw = true;
+	}
+	if (m_PreviewMode > SG_NORMAL_BUILTIN){
+		CreasePreview(doc, m_PreviewMode, m_Angle, filter, false);
+		redraw = true;
+	}
+	if (redraw) RedrawAllScene();
+}
+
+void SmoothingGroupPlugin::OnObjectModified(MQDocument doc)
+{
+	MarkPreviewDirty(doc, false);
+}
+
+void SmoothingGroupPlugin::OnUpdateObjectList(MQDocument doc)
+{
+	if (doc == NULL || m_InternalEdit) return;
+	std::vector<UINT> current;
+	current.reserve((size_t)doc->GetObjectCount());
+	for (int oi = 0; oi < doc->GetObjectCount(); oi++){
+		MQObject obj = doc->GetObject(oi);
+		current.push_back(obj != NULL ? obj->GetUniqueID() : 0);
+	}
+	bool structureChanged = current != m_KnownObjectUIDs;
+	m_KnownObjectUIDs.swap(current);
+	MarkPreviewDirty(doc, structureChanged);
+}
+
+BOOL SmoothingGroupPlugin::OnUndo(MQDocument doc, int)
+{
+	MarkPreviewDirty(doc, true);
+	return FALSE;
+}
+
+BOOL SmoothingGroupPlugin::OnRedo(MQDocument doc, int)
+{
+	MarkPreviewDirty(doc, true);
+	return FALSE;
 }
 
 //---------------------------------------------------------------------------
@@ -541,8 +834,8 @@ void SmoothingGroupPlugin::AssignGroup(MQDocument doc, int group, bool add)
 	swprintf(buf, 128, L"%d 个面归入组 %d", n, group);
 	SetStatusString(buf);
 	RefreshGroupList();
-	if (m_ColorEnabled) Colorize(doc, true, &m_ObjDirty);
-	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty);
+	if (m_ColorEnabled) Colorize(doc, true, &m_ObjDirty, false);
+	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty, false);
 	m_ObjDirty.clear();
 	RedrawAllScene();
 }
@@ -594,8 +887,8 @@ void SmoothingGroupPlugin::ToggleAssignGroup(MQDocument doc, int group)
 		swprintf(buf, 64, L"选中面已移出组 %d", group);
 		SetStatusString(buf);
 		RefreshGroupList();
-		if (m_ColorEnabled) Colorize(doc, true, &m_ObjDirty);
-		if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty);
+		if (m_ColorEnabled) Colorize(doc, true, &m_ObjDirty, false);
+		if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty, false);
 		m_ObjDirty.clear();
 		RedrawAllScene();
 	}else{
@@ -623,8 +916,8 @@ void SmoothingGroupPlugin::ClearGroup(MQDocument doc, bool selectedOnly)
 		}
 	}
 	RefreshGroupList();
-	if (m_ColorEnabled) Colorize(doc, true, &m_ObjDirty);
-	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty);
+	if (m_ColorEnabled) Colorize(doc, true, &m_ObjDirty, false);
+	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty, false);
 	m_ObjDirty.clear();
 	RedrawAllScene();
 }
@@ -660,6 +953,7 @@ void SmoothingGroupPlugin::SelectByGroup(MQDocument doc, int group)
 
 void SmoothingGroupPlugin::AutoGroup(MQDocument doc, float angleDeg, bool selectedOnly)
 {
+	DWORD t0 = GetTickCount();
 	int uid = EnsureUserData(doc);
 	if (uid <= 0) return;
 	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
@@ -790,36 +1084,154 @@ void SmoothingGroupPlugin::AutoGroup(MQDocument doc, float angleDeg, bool select
 	}
 	SetStatusString(buf);
 	RefreshGroupList();
-	Colorize(doc, true);
-	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle);
+	Colorize(doc, true, nullptr, false);
+	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, nullptr, false);
+	SGLog("AutoGroup total took %u ms, selectedOnly=%d, faces=%d, islands=%d",
+	      GetTickCount() - t0, selectedOnly ? 1 : 0, candidateFaces, totalIslands);
 	RedrawAllScene();
 }
 
-void SmoothingGroupPlugin::Colorize(MQDocument doc, bool enable, const std::vector<char>* onlyObjs)
+void SmoothingGroupPlugin::ResetColorState()
 {
-	m_ColorEnabled = enable;
-	int uid = EnsureUserData(doc);
+	m_ColorStateDoc = NULL;
+	m_ColorMaterialModes.clear();
+	m_ColorObjects.clear();
+	m_PreviewMaterialDoc = NULL;
+	m_PreviewMaterialIndex = -1;
+}
 
-	int numMat = doc->GetMaterialCount();
-	for (int mi = 0; mi < numMat; mi++){
-		MQMaterial mat = doc->GetMaterial(mi);
-		if (mat) mat->SetVertexColor(enable ? MQMATERIAL_VERTEXCOLOR_DIFFUSE
-		                                    : MQMATERIAL_VERTEXCOLOR_DISABLE);
+void SmoothingGroupPlugin::CaptureColorObject(MQDocument doc, int oi, MQObject obj)
+{
+	if (m_ColorStateDoc != doc){
+		ResetColorState();
+		m_ColorStateDoc = doc;
+	}
+	UINT objectUid = obj->GetUniqueID();
+	if (objectUid == 0) return;
+	ColorObjectBackup &backup = m_ColorObjects[objectUid];
+	if (backup.captured) return;
+	backup.objectUid = objectUid;
+	int nf = obj->GetFaceCount();
+	backup.faceUids.resize((size_t)nf, 0);
+	backup.offsets.resize((size_t)nf + 1, 0);
+	for (int fi = 0; fi < nf; fi++){
+		backup.faceUids[(size_t)fi] = obj->GetFaceUniqueID(fi);
+		int nv = obj->GetFacePointCount(fi);
+		backup.offsets[(size_t)fi + 1] = backup.offsets[(size_t)fi] + nv;
+		for (int i = 0; i < nv; i++)
+			backup.colors.push_back(obj->GetFaceVertexColor(fi, i));
+	}
+	backup.captured = true;
+}
+
+void SmoothingGroupPlugin::Colorize(MQDocument doc, bool enable, const std::vector<char>* onlyObjs, bool redraw)
+{
+	DWORD t0 = GetTickCount();
+	bool previousInternalEdit = m_InternalEdit;
+	m_InternalEdit = true;
+	m_ColorEnabled = enable;
+
+	if (!enable){
+		if (m_ColorStateDoc != doc){
+			m_InternalEdit = previousInternalEdit;
+			if (redraw) RedrawAllScene();
+			return;
+		}
+		int restoredFaces = 0;
+		int previewIndex = m_PreviewMaterialDoc == doc ? m_PreviewMaterialIndex : -1;
+		for (auto &entry : m_ColorObjects){
+			ColorObjectBackup &backup = entry.second;
+			if (!backup.captured) continue;
+			MQObject obj = doc->GetObjectFromUniqueID((int)backup.objectUid);
+			if (obj == NULL) continue;
+			obj->RemoveRenderFlag(MQOBJECT_RENDER_VERTEXCOLOR);
+			int nf = obj->GetFaceCount();
+			for (int fi = 0; fi < nf; fi++)
+				if (previewIndex >= 0 && obj->GetFaceMaterial(fi) == previewIndex)
+					obj->SetFaceMaterial(fi, -1);
+			for (int originalFace = 0; originalFace + 1 < (int)backup.offsets.size(); originalFace++){
+				if (originalFace >= (int)backup.faceUids.size()) break;
+				int fi = obj->GetFaceIndexFromUniqueID(backup.faceUids[(size_t)originalFace]);
+				if (fi < 0 || fi >= nf) continue;
+				int begin = backup.offsets[(size_t)originalFace];
+				int end = backup.offsets[(size_t)originalFace + 1];
+				int nv = obj->GetFacePointCount(fi);
+				if (nv != end - begin || end > (int)backup.colors.size()) continue;
+				for (int i = 0; i < nv; i++)
+					obj->SetFaceVertexColor(fi, i, backup.colors[(size_t)begin + i]);
+				restoredFaces++;
+			}
+		}
+		int numMat = doc->GetMaterialCount();
+		for (int mi = 0; mi < numMat && mi < (int)m_ColorMaterialModes.size(); mi++){
+			if (mi == previewIndex || m_ColorMaterialModes[mi] < 0) continue;
+			MQMaterial mat = doc->GetMaterial(mi);
+			if (mat) mat->SetVertexColor(m_ColorMaterialModes[mi]);
+		}
+		if (previewIndex >= 0 && doc->GetMaterial(previewIndex) != NULL)
+			doc->DeleteMaterial(previewIndex);
+		ResetColorState();
+		m_InternalEdit = previousInternalEdit;
+		SGLog("Colorize off took %u ms, restoredFaces=%d", GetTickCount() - t0, restoredFaces);
+		if (redraw) RedrawAllScene();
+		return;
 	}
 
+	if (m_ColorStateDoc != doc){
+		ResetColorState();
+		m_ColorStateDoc = doc;
+	}
+	int uid = EnsureUserData(doc);
+	int numMat = doc->GetMaterialCount();
+	if ((int)m_ColorMaterialModes.size() < numMat) m_ColorMaterialModes.resize(numMat, -1);
+	for (int mi = 0; mi < numMat; mi++){
+		if (m_PreviewMaterialDoc == doc && mi == m_PreviewMaterialIndex) continue;
+		MQMaterial mat = doc->GetMaterial(mi);
+		if (!mat) continue;
+		if (m_ColorMaterialModes[mi] < 0) m_ColorMaterialModes[mi] = mat->GetVertexColor();
+		if (mat->GetVertexColor() != MQMATERIAL_VERTEXCOLOR_DIFFUSE)
+			mat->SetVertexColor(MQMATERIAL_VERTEXCOLOR_DIFFUSE);
+	}
+
+	int stalePreview = -1;
+	if (m_PreviewMaterialDoc == doc && m_PreviewMaterialIndex >= 0 &&
+	    doc->GetMaterial(m_PreviewMaterialIndex) == NULL){
+		stalePreview = m_PreviewMaterialIndex;
+		m_PreviewMaterialIndex = -1;
+	}
+	int coloredFaces = 0, previewFaces = 0;
 	int numObj = doc->GetObjectCount();
 	for (int oi = 0; oi < numObj; oi++){
-		if (onlyObjs && oi < (int)onlyObjs->size() && !(*onlyObjs)[oi]) continue;
+		if (onlyObjs && (oi >= (int)onlyObjs->size() || !(*onlyObjs)[oi])) continue;
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL || !obj->GetVisible() || obj->GetLocking()) continue;
-		if (enable) obj->AddRenderFlag(MQOBJECT_RENDER_VERTEXCOLOR);
-		else        obj->RemoveRenderFlag(MQOBJECT_RENDER_VERTEXCOLOR);
+		CaptureColorObject(doc, oi, obj);
+		obj->AddRenderFlag(MQOBJECT_RENDER_VERTEXCOLOR);
 		int nf = obj->GetFaceCount();
 		for (int fi = 0; fi < nf; fi++){
 			int nv = obj->GetFacePointCount(fi);
 			if (nv == 0) continue;
+			int faceMaterial = obj->GetFaceMaterial(fi);
+			if (faceMaterial < 0 || faceMaterial == stalePreview){
+				if (m_PreviewMaterialIndex < 0){
+					MQMaterial preview = MQ_CreateMaterial();
+					if (preview){
+						preview->SetName("SG Preview (temporary)");
+						preview->SetColor(MQColor(1.0f, 1.0f, 1.0f));
+						preview->SetVertexColor(MQMATERIAL_VERTEXCOLOR_DIFFUSE);
+						m_PreviewMaterialIndex = doc->AddMaterial(preview);
+						if (m_PreviewMaterialIndex < 0) preview->DeleteThis();
+					}
+					if (m_PreviewMaterialIndex >= 0) m_PreviewMaterialDoc = doc;
+					else SGLog("Colorize: failed to create preview material");
+				}
+				if (m_PreviewMaterialIndex >= 0){
+					obj->SetFaceMaterial(fi, m_PreviewMaterialIndex);
+					previewFaces++;
+				}
+			}
 			unsigned int color = 0xFFFFFFFF;
-			if (enable && uid > 0){
+			if (uid > 0){
 				unsigned int mask = 0;
 				obj->GetFaceUserData(uid, fi, &mask);
 				if (mask){
@@ -830,26 +1242,33 @@ void SmoothingGroupPlugin::Colorize(MQDocument doc, bool enable, const std::vect
 			}
 			for (int i = 0; i < nv; i++)
 				obj->SetFaceVertexColor(fi, i, color);
+			coloredFaces++;
 		}
 	}
-	RedrawAllScene();
+	SGLog("Colorize on took %u ms, faces=%d, previewFaces=%d, previewMat=%d",
+	      GetTickCount() - t0, coloredFaces, previewFaces, m_PreviewMaterialIndex);
+	m_InternalEdit = previousInternalEdit;
+	if (redraw) RedrawAllScene();
 }
 
 //---------------------------------------------------------------------------
 // crease preview (native-smoothing compatible)
 //---------------------------------------------------------------------------
-void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs)
+void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs, bool redraw)
 {
 	DWORD t0 = GetTickCount();
+	bool previousInternalEdit = m_InternalEdit;
+	m_InternalEdit = true;
 	int uid = EnsureUserData(doc);
 	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
+	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
 	int numObj = doc->GetObjectCount();
 	for (int oi = 0; oi < numObj; oi++){
-		if (onlyObjs && oi < (int)onlyObjs->size() && !(*onlyObjs)[oi]) continue;
+		if (onlyObjs && (oi >= (int)onlyObjs->size() || !(*onlyObjs)[oi])) continue;
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL || !obj->GetVisible() || obj->GetLocking()) continue;
 		ObjInfo info;
-		AnalyzeObject(obj, uid, info);
+		AnalyzeObject(obj, uid, info, edgeUid);
 		int nf = (int)info.fverts.size();
 		if (nf == 0) continue;
 
@@ -876,11 +1295,12 @@ void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDe
 		obj->UpdateNormal();  // 通知渲染器法线已变（否则 GPU 缓存不更新）
 	}
 	SGLog("CreasePreview took %u ms", GetTickCount() - t0);
-	static const wchar_t *names[] = {L"自带法线（原生自动）", L"平滑组（固定法线预览）", L"组合（固定法线预览）"};
+	static const wchar_t *names[] = {L"自带法线（原生自动）", L"平滑组（显式折痕优先）", L"组合（显式折痕优先）", L"显式边（无数据用 SG）"};
 	wchar_t buf[128];
 	swprintf(buf, 128, L"法线预览：%s", names[mode]);
 	SetStatusString(buf);
-	RedrawAllScene();
+	m_InternalEdit = previousInternalEdit;
+	if (redraw) RedrawAllScene();
 }
 
 //---------------------------------------------------------------------------
@@ -888,9 +1308,6 @@ void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDe
 //---------------------------------------------------------------------------
 void SmoothingGroupPlugin::ExportOBJ(MQDocument doc, int mode, float angleDeg)
 {
-	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
-	int uid = EnsureUserData(doc);
-
 	wchar_t path[MAX_PATH] = {0};
 	OPENFILENAMEW ofn = {0};
 	ofn.lStructSize = sizeof(ofn);
@@ -901,56 +1318,95 @@ void SmoothingGroupPlugin::ExportOBJ(MQDocument doc, int mode, float angleDeg)
 	ofn.lpstrDefExt = L"obj";
 	ofn.Flags = OFN_OVERWRITEPROMPT;
 	if (!GetSaveFileNameW(&ofn)) return;
+	if (WriteOBJ(doc, mode, angleDeg, path)){
+		wchar_t buf[MAX_PATH + 32];
+		swprintf(buf, MAX_PATH + 32, L"已导出：%s", path);
+		SetStatusString(buf);
+	}else SetStatusString(L"无法写入文件");
+}
 
+bool SmoothingGroupPlugin::WriteOBJ(MQDocument doc, int mode, float angleDeg, const wchar_t *path)
+{
+	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
+	int uid = EnsureUserData(doc);
+	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
 	FILE *fp = _wfopen(path, L"w");
-	if (!fp){
-		SetStatusString(L"无法写入文件");
-		return;
-	}
+	if (!fp) return false;
 	fprintf(fp, "# SmoothingGroup OBJ export (mode=%d)\n", mode);
 
-	int vOffset = 1, vnOffset = 1;
-	int numObj = doc->GetObjectCount();
-	for (int oi = 0; oi < numObj; oi++){
+	int vOffset = 1, vtOffset = 1, vnOffset = 1;
+	for (int oi = 0; oi < doc->GetObjectCount(); oi++){
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL || !obj->GetVisible()) continue;
 		int nv = obj->GetVertexCount();
 		ObjInfo info;
-		AnalyzeObject(obj, uid, info);
+		AnalyzeObject(obj, uid, info, edgeUid);
 		int nf = (int)info.fverts.size();
-
-		fprintf(fp, "o object%d\n", oi);
+		std::string name = MQEncoding::WideToUtf8(obj->GetNameW().c_str());
+		fprintf(fp, "o %s\n", name.empty() ? "object" : name.c_str());
 		for (int vi = 0; vi < nv; vi++){
 			MQPoint p = obj->GetVertex(vi);
 			fprintf(fp, "v %.6f %.6f %.6f\n", p.x, p.y, p.z);
 		}
 
-		std::vector<MQPoint> cornerNormals = ComputeCornerNormals(info, mode, cosT);
+		int cornerCount = 0;
+		for (int fi = 0; fi < nf; fi++) cornerCount += (int)info.fverts[fi].size();
+		std::vector<MQCoordinate> cornerUV((size_t)cornerCount);
+		int uvIndex = 0;
+		for (int fi = 0; fi < nf; fi++)
+			for (int ci = 0; ci < (int)info.fverts[fi].size(); ci++)
+				obj->GetFaceCoordinate(fi, ci, cornerUV[uvIndex++]);
+		for (size_t i = 0; i < cornerUV.size(); i++)
+			fprintf(fp, "vt %.6f %.6f\n", cornerUV[i].u, cornerUV[i].v);
+
+		std::vector<MQPoint> cornerNormals;
+		if (mode == SG_NORMAL_BUILTIN){
+			MQObjNormal nativeNormals(obj);
+			cornerNormals.reserve((size_t)cornerCount);
+			for (int fi = 0; fi < nf; ++fi)
+				for (int ci = 0; ci < (int)info.fverts[fi].size(); ++ci)
+					cornerNormals.push_back(nativeNormals.Get(fi, ci));
+		}else cornerNormals = ComputeCornerNormals(info, mode, cosT);
 		for (size_t i = 0; i < cornerNormals.size(); i++){
 			const MQPoint &n = cornerNormals[i];
-			fprintf(fp, "vn %.4f %.4f %.4f\n", n.x, n.y, n.z);
+			fprintf(fp, "vn %.6f %.6f %.6f\n", n.x, n.y, n.z);
 		}
 
-		int vnCur = vnOffset;
-		std::vector<int> vidx;
+		int vtCur = vtOffset, vnCur = vnOffset;
+		std::vector<int> objSmoothing;
+		if (mode != SG_NORMAL_BUILTIN) objSmoothing = BuildOBJFaceSmoothing(info, mode, cosT);
 		for (int fi = 0; fi < nf; fi++){
 			int nvf = (int)info.fverts[fi].size();
 			if (nvf == 0) continue;
-			vidx.resize(nvf);
-			obj->GetFacePointArray(fi, vidx.data());
+			const std::vector<int> &vidx = info.fverts[fi];
+			unsigned int mask = info.fmask[fi];
+			if (info.hasSGData) fprintf(fp, "# mq_sg_mask 0x%08X\n", mask);
+			// BUILTIN exports the current MQ normals; omit s entirely rather than
+			// contradicting those normals with an artificial `s off`.
+			if (mode != SG_NORMAL_BUILTIN){
+				if (objSmoothing[fi] > 0) fprintf(fp, "s %d\n", objSmoothing[fi]);
+				else fprintf(fp, "s off\n");
+			}
+			if (info.explicitEdges){
+				fprintf(fp, "# mq_edge_sharp");
+				for (int i = 0; i < nvf; i++){
+					auto sharp = info.edgeSharp.find(EdgeKey(vidx[i],vidx[(i+1)%nvf]));
+					if (sharp != info.edgeSharp.end() && sharp->second) fprintf(fp, " %d", i);
+				}
+				fprintf(fp, "\n");
+			}
 			fprintf(fp, "f");
-			for (int i = 0; i < nvf; i++)
-				fprintf(fp, " %d//%d", vidx[i] + vOffset, vnCur++);
+			for (int i = nvf - 1; i >= 0; i--)
+				fprintf(fp, " %d/%d/%d", vidx[i] + vOffset, vtCur + i, vnCur + i);
 			fprintf(fp, "\n");
+			vtCur += nvf;
+			vnCur += nvf;
 		}
 		vOffset += nv;
+		vtOffset = vtCur;
 		vnOffset = vnCur;
 	}
-	fclose(fp);
-
-	wchar_t buf[MAX_PATH + 32];
-	swprintf(buf, MAX_PATH + 32, L"已导出：%s", path);
-	SetStatusString(buf);
+	return fclose(fp) == 0;
 }
 
 //---------------------------------------------------------------------------
@@ -972,37 +1428,261 @@ bool SmoothingGroupPlugin::HitFace(MQScene scene, POINT pt, int& outObj, int& ou
 void SmoothingGroupPlugin::ToggleFace(MQDocument doc, int oi, int fi, int mode)
 {
 	bool sel = doc->IsSelectFace(oi, fi) != 0;
-	if (mode == 1){          // add only
+	if (mode == 1){
 		if (!sel) doc->AddSelectFace(oi, fi);
-	}else if (mode == 2){    // remove only
+	}else if (mode == 2){
 		if (sel) doc->DeleteSelectFace(oi, fi);
-	}else{                   // toggle
-		if (sel) doc->DeleteSelectFace(oi, fi);
-		else     doc->AddSelectFace(oi, fi);
+	}else{
+		if (!sel) doc->AddSelectFace(oi, fi);
 	}
+}
+
+void SmoothingGroupPlugin::ApplyAreaSelection(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state)
+{
+	if (!state.Shift && !state.Ctrl) doc->ClearSelect(MQDOC_CLEARSELECT_FACE);
+	if (!m_SelectOperation.IsValid()) return;
+	EDIT_OPTION option;
+	GetEditOption(option);
+	int current = doc->GetCurrentObjectIndex();
+	int numObj = doc->GetObjectCount();
+	for (int oi = 0; oi < numObj; oi++){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL || !obj->GetVisible() || obj->GetLocking()) continue;
+		if (option.CurrentObjectOnly && oi != current) continue;
+		int nf = obj->GetFaceCount();
+		for (int fi = 0; fi < nf; fi++){
+			int nv = obj->GetFacePointCount(fi);
+			if (nv < 3) continue;
+			std::vector<int> vertices(nv);
+			obj->GetFacePointArray(fi, vertices.data());
+			MQPoint center(0, 0, 0);
+			for (int vi : vertices) center += obj->GetVertex(vi);
+			center = center * (1.0f / nv);
+			MQPoint screen = scene->Convert3DToScreen(center);
+			if (screen == MQPoint(0, 0, 0) || !m_SelectOperation.IsInside(screen)) continue;
+			if (state.Ctrl) doc->DeleteSelectFace(oi, fi);
+			else doc->AddSelectFace(oi, fi);
+		}
+	}
+}
+
+bool SmoothingGroupPlugin::HitNative(MQScene scene, POINT pt, int& outObj, int& outFace, int& outLine)
+{
+	HIT_TEST_PARAM ht;
+	ht.TestVertex = FALSE;
+	ht.TestLine = TRUE;
+	ht.TestFace = TRUE;
+	if (!HitTest(scene, pt, ht) || ht.ObjectIndex < 0 || ht.FaceIndex < 0) return false;
+	outObj = ht.ObjectIndex;
+	outFace = ht.FaceIndex;
+	outLine = ht.LineIndex;
+	return true;
+}
+
+void SmoothingGroupPlugin::ClearBrushCache()
+{
+	m_BrushCacheValid = false;
+	m_BrushCache.clear();
+	m_BrushCacheDoc = NULL;
+	m_BrushCacheScene = NULL;
+	m_BrushCacheCurrent = -1;
+}
+
+void SmoothingGroupPlugin::ApplyBrush(MQDocument doc, MQScene scene, POINT pt, bool ctrl)
+{
+	EDIT_OPTION option;
+	GetEditOption(option);
+	bool currentOnly = option.CurrentObjectOnly != 0;
+	bool frontOnly = m_NativeOptions.cullBackfaces;
+	int current = doc->GetCurrentObjectIndex();
+	float view[16], proj[16];
+	scene->GetViewMatrix(view);
+	scene->GetProjMatrix(proj);
+	bool sameView = true;
+	for (int i = 0; i < 16; i++){
+		if (view[i] != m_BrushView[i] || proj[i] != m_BrushProj[i]){
+			sameView = false;
+			break;
+		}
+	}
+	if (!m_BrushCacheValid || m_BrushCacheDoc != doc || m_BrushCacheScene != scene ||
+	    m_BrushCacheCurrentOnly != currentOnly || m_BrushCacheFrontOnly != frontOnly ||
+	    m_BrushCacheCurrent != current || !sameView){
+		m_BrushCache.clear();
+		int numObj = doc->GetObjectCount();
+		for (int oi = 0; oi < numObj; oi++){
+			MQObject obj = doc->GetObject(oi);
+			if (!obj || !obj->GetVisible() || obj->GetLocking()) continue;
+			if (currentOnly && oi != current) continue;
+			int nf = obj->GetFaceCount();
+			for (int fi = 0; fi < nf; fi++){
+				if (obj->GetFacePointCount(fi) < 3) continue;
+				if (frontOnly && !MizugiNative::FaceFront(scene, obj, fi)) continue;
+				MQPoint screen = scene->Convert3DToScreen(MizugiNative::FaceCenter(obj, fi));
+				if (screen == MQPoint(0, 0, 0) || screen.z <= 0) continue;
+				m_BrushCache.push_back(BrushCacheEntry{oi, fi, screen});
+			}
+		}
+		m_BrushCacheDoc = doc;
+		m_BrushCacheScene = scene;
+		m_BrushCacheCurrentOnly = currentOnly;
+		m_BrushCacheFrontOnly = frontOnly;
+		m_BrushCacheCurrent = current;
+		for (int i = 0; i < 16; i++){
+			m_BrushView[i] = view[i];
+			m_BrushProj[i] = proj[i];
+		}
+		m_BrushCacheValid = true;
+		m_BrushBuilds++;
+	}
+
+	std::vector<MizugiNative::Face> faces;
+	float radius = m_NativeOptions.brushRadius;
+	double radius2 = double(radius) * radius;
+	for (const BrushCacheEntry &entry : m_BrushCache){
+		double dx = entry.screen.x - pt.x;
+		double dy = entry.screen.y - pt.y;
+		if (dx * dx + dy * dy <= radius2)
+			faces.push_back(MizugiNative::Face{entry.object, entry.face});
+	}
+	m_BrushChanged += ApplyNativeFaces(doc, faces, ctrl, false);
+	m_BrushQueries++;
+	m_BrushLastApply = GetTickCount();
+}
+
+int SmoothingGroupPlugin::ApplyNativeFaces(MQDocument doc, const std::vector<MizugiNative::Face>& faces, bool ctrl, bool clear)
+{
+	if (clear){
+		doc->ClearSelect(MQDOC_CLEARSELECT_FACE);
+		m_ListDirty = true;
+	}
+	int changed = 0;
+	for (const MizugiNative::Face &face : faces){
+		bool selected = doc->IsSelectFace(face.object, face.face) != 0;
+		if (ctrl){
+			if (!selected) continue;
+			doc->DeleteSelectFace(face.object, face.face);
+		}else{
+			if (selected) continue;
+			doc->AddSelectFace(face.object, face.face);
+		}
+		changed++;
+	}
+	if (changed > 0) m_ListDirty = true;
+	return changed;
 }
 
 BOOL SmoothingGroupPlugin::OnLeftButtonDown(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state)
 {
-	int oi, fi;
-	if (!HitFace(scene, state.MousePos, oi, fi)) return TRUE;
-
-	m_DragObject = oi;
-	m_DragFace = fi;
+	m_SelectOperation.Clear();
+	m_DragObject = m_DragFace = -1;
 	m_DragMode = state.Shift ? 1 : (state.Ctrl ? 2 : 0);
-
-	ToggleFace(doc, oi, fi, m_DragMode);
-	m_ListDirty = true;
-	RedrawScene(scene);
+	m_BrushActive = false;
+	ClearBrushCache();
+	m_BrushQueries = m_BrushBuilds = m_BrushChanged = 0;
+	m_BrushGestureStart = m_BrushLastApply = GetTickCount();
+	int oi, fi, line;
+	if (HitNative(scene, state.MousePos, oi, fi, line)){
+		bool shift = state.Shift != 0, ctrl = state.Ctrl != 0;
+		switch (m_NativeMode){
+		case 0:
+			if (m_DragMode == 0) doc->ClearSelect(MQDOC_CLEARSELECT_FACE);
+			m_DragObject = oi;
+			m_DragFace = fi;
+			ToggleFace(doc, oi, fi, m_DragMode);
+			m_ListDirty = true;
+			RedrawScene(scene);
+			break;
+		case 1:
+			ApplyNativeFaces(doc, MizugiNative::JoinFaces(doc, oi, fi, m_NativeOptions), ctrl, !shift && !ctrl);
+			break;
+		case 2: {
+			std::vector<MizugiNative::Face> faces;
+			std::vector<MizugiNative::Edge> edges;
+			MizugiNative::BeltStrip(doc, oi, fi, line, faces, edges);
+			ApplyNativeFaces(doc, faces, ctrl, !shift && !ctrl);
+			break;
+		}
+		case 3: {
+			std::vector<MizugiNative::Face> faces;
+			std::vector<MizugiNative::Edge> edges;
+			MizugiNative::BeltStrip(doc, oi, fi, line, faces, edges);
+			if (!shift && !ctrl) doc->ClearSelect(MQDOC_CLEARSELECT_LINE);
+			for (const MizugiNative::Edge &edge : edges){
+				if (ctrl) doc->DeleteSelectLine(edge.object, edge.face, edge.line);
+				else doc->AddSelectLine(edge.object, edge.face, edge.line);
+			}
+			m_ListDirty = true;
+			break;
+		}
+		case 4: {
+			std::vector<MizugiNative::Face> faces;
+			faces.push_back(MizugiNative::Face{oi, fi});
+			std::vector<MizugiNative::Face> grow = MizugiNative::GrowFaces(doc, oi, fi, m_NativeOptions);
+			faces.insert(faces.end(), grow.begin(), grow.end());
+			ApplyNativeFaces(doc, faces, ctrl, false);
+			break;
+		}
+		case 5:
+			if (m_RouteObject != oi || m_RouteFace < 0){
+				m_RouteObject = oi;
+				m_RouteFace = fi;
+				ApplyNativeFaces(doc, std::vector<MizugiNative::Face>(1, MizugiNative::Face{oi, fi}), ctrl, !shift && !ctrl);
+				SetStatusString(L"路径起点已设置，点击终点；右键结束");
+			}else{
+				std::vector<MizugiNative::Face> path = MizugiNative::RouteFaces(doc, oi, m_RouteFace, fi, m_NativeOptions);
+				if (path.empty()) SetStatusString(L"两个面之间没有符合限制的路径");
+				else ApplyNativeFaces(doc, path, ctrl, false);
+				m_RouteObject = -1;
+				m_RouteFace = -1;
+			}
+			break;
+		case 6:
+			doc->SetCurrentObjectIndex(oi);
+			if (!shift && !ctrl) doc->ClearSelect(MQDOC_CLEARSELECT_FACE);
+			ToggleFace(doc, oi, fi, m_DragMode);
+			m_ListDirty = true;
+			break;
+		case 7: {
+			m_BrushActive = true;
+			if (!shift && !ctrl) doc->ClearSelect(MQDOC_CLEARSELECT_FACE);
+			ApplyBrush(doc, scene, state.MousePos, ctrl);
+			RedrawScene(scene);
+			break;
+		}
+		}
+		return TRUE;
+	}
+	if (m_NativeMode != 0) return TRUE;
+	EDIT_OPTION option;
+	GetEditOption(option);
+	if (option.SelectRect) m_SelectOperation.Begin(MQSelectOperation::SELECT_RECT, state.MousePos);
+	else if (option.SelectRope) m_SelectOperation.Begin(MQSelectOperation::SELECT_ROPE, state.MousePos);
+	else if (m_DragMode == 0){
+		doc->ClearSelect(MQDOC_CLEARSELECT_FACE);
+		m_ListDirty = true;
+	}
 	return TRUE;
 }
 
 BOOL SmoothingGroupPlugin::OnLeftButtonMove(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state)
 {
+	if (m_BrushActive){
+		DWORD now = GetTickCount();
+		if (now - m_BrushLastApply < 33) return TRUE;
+		ApplyBrush(doc, scene, state.MousePos, state.Ctrl != 0);
+		RedrawScene(scene);
+		return TRUE;
+	}
+	if (m_SelectOperation.GetType() != MQSelectOperation::SELECT_NONE){
+		m_SelectOperation.Move(state.MousePos);
+		RedrawScene(scene);
+		return TRUE;
+	}
+	if (m_DragObject < 0) return TRUE;
 	int oi, fi;
 	if (!HitFace(scene, state.MousePos, oi, fi)) return TRUE;
 	if (oi == m_DragObject && fi == m_DragFace) return TRUE;
-
 	m_DragObject = oi;
 	m_DragFace = fi;
 	ToggleFace(doc, oi, fi, m_DragMode);
@@ -1013,10 +1693,25 @@ BOOL SmoothingGroupPlugin::OnLeftButtonMove(MQDocument doc, MQScene scene, MOUSE
 
 BOOL SmoothingGroupPlugin::OnLeftButtonUp(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state)
 {
+	if (m_BrushActive){
+		// 节流不能丢掉最后一段轨迹；释放时始终按最终坐标补算一次。
+		ApplyBrush(doc, scene, state.MousePos, state.Ctrl != 0);
+		m_BrushActive = false;
+		SGLog("Brush gesture took %u ms, queries=%d, builds=%d, cacheFaces=%u, changed=%d",
+		      GetTickCount() - m_BrushGestureStart, m_BrushQueries, m_BrushBuilds,
+		      (unsigned int)m_BrushCache.size(), m_BrushChanged);
+		ClearBrushCache();
+		RedrawScene(scene);
+	}
+	if (m_SelectOperation.GetType() != MQSelectOperation::SELECT_NONE){
+		ApplyAreaSelection(doc, scene, state);
+		m_SelectOperation.Finish();
+		m_ListDirty = true;
+	}
 	m_DragObject = m_DragFace = -1;
 	if (m_ListDirty){
 		m_ListDirty = false;
-		RefreshGroupList();
+		m_SelDirty = true;
 		RedrawAllScene();
 	}
 	return TRUE;
@@ -1024,7 +1719,13 @@ BOOL SmoothingGroupPlugin::OnLeftButtonUp(MQDocument doc, MQScene scene, MOUSE_B
 
 BOOL SmoothingGroupPlugin::OnRightButtonDown(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state)
 {
-	return FALSE;  // 右键归还视角旋转（水杉惯例）
+	if (m_NativeMode == 5){
+		m_RouteObject = -1;
+		m_RouteFace = -1;
+		SetStatusString(L"路径选择已结束");
+		return TRUE;
+	}
+	return FALSE;
 }
 
 BOOL SmoothingGroupPlugin::OnMouseMove(MQDocument doc, MQScene scene, MOUSE_BUTTON_STATE& state)
@@ -1042,9 +1743,13 @@ BOOL SmoothingGroupPlugin::OnMouseMove(MQDocument doc, MQScene scene, MOUSE_BUTT
 
 void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int height)
 {
+	FlushPreview(doc);
 	if (m_SelDirty){
 		m_SelDirty = false;
 		RefreshGroupList();
+	}
+	if (m_SelectOperation.GetType() != MQSelectOperation::SELECT_NONE){
+		m_SelectOperation.Draw(this, doc, scene);
 	}
 	if (m_HoverObject < 0 || m_HoverFace < 0) return;
 	MQObject obj = doc->GetObject(m_HoverObject);
@@ -1081,12 +1786,12 @@ void SmoothingGroupPlugin::SelectSharpEdges(MQDocument doc, bool byAngle, float 
 	for (int oi = 0; oi < numObj; oi++){
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL || !obj->GetVisible() || obj->GetLocking()) continue;
-		// 与导出器一致的判定模式：显式折痕（edge_state 标志）∪ 平滑组掩码
+		// 与导出器一致：显式边状态存在时优先；否则使用平滑组掩码
 		char edgeState = 0;
 		bool explicitMode = (edgeUid > 0 && obj->GetUserData(edgeUid, &edgeState) && edgeState);
 		bool sgMode = (uid > 0);
 		ObjInfo info;
-		AnalyzeObject(obj, uid, info);
+		AnalyzeObject(obj, uid, info, edgeUid);
 		for (auto &kv : info.edgeFaces){
 			auto &list = kv.second;
 			bool sharp = false;
@@ -1100,28 +1805,19 @@ void SmoothingGroupPlugin::SelectSharpEdges(MQDocument doc, bool byAngle, float 
 					sharp = (d < cosT);
 				}
 			}else if (list.size() >= 2){
-				// 统一规则：折痕强制为硬边；无折痕时看平滑组
 				if (explicitMode){
 					for (auto &fc : list)
 						if (obj->GetFaceEdgeCrease(fc.first, fc.second) >= 0.5f){ creaseSharp = true; break; }
-				}
-				if (!creaseSharp && sgMode){
+					sharp = creaseSharp;
+					if (creaseSharp) nCrease++;
+				}else if (sgMode){
 					size_t cnt = list.size();
 					for (size_t a = 0; a < cnt && !sgSharp; a++)
-						for (size_t b = a + 1; b < cnt; b++){
-							unsigned int ma = info.fmask[list[a].first], mb = info.fmask[list[b].first];
-							if (explicitMode){
-								// 折痕+平滑组合：仅已分组面参与组判定，未分组面服从折痕
-								if (ma != 0 && mb != 0 && (ma & mb) == 0){ sgSharp = true; break; }
-							}else{
-								// 纯平滑组：无共同组（含未分组面）即硬边
-								if ((ma & mb) == 0){ sgSharp = true; break; }
-							}
-						}
+						for (size_t b = a + 1; b < cnt; b++)
+							if ((info.fmask[list[a].first] & info.fmask[list[b].first]) == 0){ sgSharp = true; break; }
+					sharp = sgSharp;
+					if (sgSharp) nSG++;
 				}
-				sharp = creaseSharp || sgSharp;
-				if (creaseSharp) nCrease++;
-				if (sgSharp) nSG++;
 			}
 			if (sharp){
 				for (auto &fc : list){
@@ -1134,7 +1830,7 @@ void SmoothingGroupPlugin::SelectSharpEdges(MQDocument doc, bool byAngle, float 
 	if (byAngle)
 		swprintf(buf, 128, L"已选中 %d 条锐边（按角度 %.0f°）", n, angleDeg);
 	else
-		swprintf(buf, 128, L"已选中 %d 条锐边（折痕 %d + 平滑组 %d，与导出一致）", n, nCrease, nSG);
+		swprintf(buf, 128, L"已选中 %d 条锐边（显式 %d，SG %d；显式优先）", n, nCrease, nSG);
 	SetStatusString(buf);
 	RedrawAllScene();
 }
@@ -1167,6 +1863,29 @@ void SmoothingGroupPlugin::SetCreaseSelected(MQDocument doc, bool mark)
 	wchar_t buf[96];
 	swprintf(buf, 96, L"%s %d 条折痕", mark ? L"已标记" : L"已清除", n);
 	SetStatusString(buf);
+	RedrawAllScene();
+}
+
+void SmoothingGroupPlugin::ClearEdgeOverride(MQDocument doc)
+{
+	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
+	if (edgeUid <= 0){ SetStatusString(L"没有显式边覆盖"); return; }
+	int count = 0;
+	for (int oi = 0; oi < doc->GetObjectCount(); oi++){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL) continue;
+		char enabled = 0;
+		if (obj->GetUserData(edgeUid, &enabled) && enabled){
+			enabled = 0;
+			obj->SetUserData(edgeUid, &enabled);
+			if (oi >= (int)m_ObjDirty.size()) m_ObjDirty.resize(oi + 1, 0);
+			m_ObjDirty[oi] = 1;
+			count++;
+		}
+	}
+	SetStatusString(count ? L"已清除显式边覆盖，恢复 SG" : L"没有显式边覆盖");
+	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, &m_ObjDirty, false);
+	m_ObjDirty.clear();
 	RedrawAllScene();
 }
 
@@ -1230,71 +1949,39 @@ void SmoothingGroupPlugin::GroupByCrease(MQDocument doc)
 		swprintf(buf, 160, L"按折痕分组完成：共 %d 组", totalGroups);
 	SetStatusString(buf);
 	RefreshGroupList();
-	if (m_ColorEnabled) Colorize(doc, true);
-	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle);
+	if (m_ColorEnabled) Colorize(doc, true, nullptr, false);
+	if (m_PreviewMode > SG_NORMAL_BUILTIN) CreasePreview(doc, m_PreviewMode, m_Angle, nullptr, false);
 	RedrawAllScene();
 }
 
 //---------------------------------------------------------------------------
-// persistence
+// Legacy E1 persistence reader. New writes are owned by SmoothingGroupIO (E2).
 //---------------------------------------------------------------------------
-void SmoothingGroupPlugin::OnSaveDocument(MQDocument doc, const char *filename, SAVE_DOCUMENT_PARAM& param)
-{
-	if (param.elem == NULL) return;
-	int numObj = doc->GetObjectCount();
-	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
-	if (edgeUid > 0){
-		for (int oi = 0; oi < numObj; oi++){
-			MQObject obj = doc->GetObject(oi);
-			if (obj == NULL) continue;
-			char enabled = 0;
-			if (!obj->GetUserData(edgeUid, &enabled) || !enabled) continue;
-			MQXmlElement child = param.elem->AddChildElement("EdgeState");
-			char numbuf[16];
-			sprintf(numbuf, "%d", oi);
-			child->SetAttribute("obj", numbuf);
-		}
-	}
-
-	int uid = m_UserDataID;
-	if (uid <= 0) return;
-	static const char *hex = "0123456789abcdef";
-	for (int oi = 0; oi < numObj; oi++){
-		MQObject obj = doc->GetObject(oi);
-		if (obj == NULL) continue;
-		int nf = obj->GetFaceCount();
-		if (nf == 0) continue;
-
-		bool any = false;
-		std::string data;
-		data.reserve(nf * 8);
-		for (int fi = 0; fi < nf; fi++){
-			unsigned int mask = 0;
-			if (obj->GetFacePointCount(fi) > 0)
-				obj->GetFaceUserData(uid, fi, &mask);
-			if (mask) any = true;
-			for (int k = 7; k >= 0; k--)
-				data += hex[(mask >> (k * 4)) & 0xF];
-		}
-		if (!any) continue;
-
-		MQXmlElement child = param.elem->AddChildElement("SG");
-		char numbuf[16];
-		sprintf(numbuf, "%d", oi);
-		child->SetAttribute("obj", numbuf);
-		child->SetAttribute("data", data.c_str());
-	}
-}
-
 void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, NEW_DOCUMENT_PARAM& param)
 {
+	m_SelectOperation.Clear();
+	m_DragObject = m_DragFace = -1;
+	m_RouteObject = -1;
+	m_RouteFace = -1;
+	m_BrushActive = false;
+	ClearBrushCache();
+	ResetColorState();
+	m_ColorEnabled = false;
+	m_PreviewDirty = false;
+	m_PreviewAllObjects = false;
+	m_PreviewObjectUID = 0;
+	m_KnownObjectUIDs.clear();
 	m_UserDataID = -1;
+	m_UserDataDoc = NULL;
 	int uid = EnsureUserData(doc);
+	m_Doc = doc;
 	if (param.elem == NULL) return;
 	int numObj = doc->GetObjectCount();
 	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
 	if (edgeUid <= 0)
 		edgeUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME, 1);
+	int e2EdgeMarkerUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_E2_EDGE_MARKER);
+	int e2MaskMarkerUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_E2_MASK_MARKER);
 	if (edgeUid > 0){
 		for (MQXmlElement child = param.elem->FirstChildElement("EdgeState");
 		     child != NULL; child = param.elem->NextChildElement("EdgeState", child)){
@@ -1302,6 +1989,8 @@ void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, N
 			if (oi < 0 || oi >= numObj) continue;
 			MQObject obj = doc->GetObject(oi);
 			if (obj == NULL) continue;
+			char e2Present = 0;
+			if (e2EdgeMarkerUid > 0 && obj->GetUserData(e2EdgeMarkerUid, &e2Present) && e2Present) continue;
 			obj->AllocUserData(edgeUid);
 			char enabled = 1;
 			obj->SetUserData(edgeUid, &enabled);
@@ -1315,21 +2004,50 @@ void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, N
 		if (oi < 0 || oi >= numObj) continue;
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL) continue;
-		obj->AllocFaceUserData(uid);
+		char e2Present = 0;
+		if (e2MaskMarkerUid > 0 && obj->GetUserData(e2MaskMarkerUid, &e2Present) && e2Present) continue;
 		std::string data = child->GetAttribute("data");
 		int nf = obj->GetFaceCount();
-		for (int fi = 0; fi < nf; fi++){
-			if (obj->GetFacePointCount(fi) == 0) continue;
-			if ((size_t)(fi * 8 + 8) > data.size()) break;
-			unsigned int mask = (unsigned int)strtoul(data.substr(fi * 8, 8).c_str(), NULL, 16);
-			obj->SetFaceUserData(uid, fi, &mask);
+		if (data.size() != (size_t)nf * 8){
+			OutputDebugStringA("SmoothingGroup: legacy E1 SG size mismatch; existing masks preserved\n");
+			continue;
 		}
+		std::vector<uint32_t> masks((size_t)nf, 0);
+		bool valid = true;
+		for (int fi = 0; fi < nf; fi++){
+			std::string token = data.substr((size_t)fi * 8, 8);
+			for (char c : token)
+				if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) valid = false;
+			if (valid) masks[(size_t)fi] = (uint32_t)strtoul(token.c_str(), NULL, 16);
+		}
+		if (!valid){
+			OutputDebugStringA("SmoothingGroup: invalid legacy E1 SG hex; existing masks preserved\n");
+			continue;
+		}
+		obj->AllocFaceUserData(uid);
+		for (int fi = 0; fi < nf; fi++)
+			if (obj->GetFacePointCount(fi) > 0) obj->SetFaceUserData(uid, fi, &masks[(size_t)fi]);
 	}
 }
 
 void SmoothingGroupPlugin::OnEndDocument(MQDocument doc)
 {
+	m_SelectOperation.Clear();
+	m_DragObject = m_DragFace = -1;
+	m_RouteObject = -1;
+	m_RouteFace = -1;
+	m_BrushActive = false;
+	ClearBrushCache();
+	if (m_ColorStateDoc == doc || m_PreviewMaterialDoc == doc){
+		ResetColorState();
+		m_ColorEnabled = false;
+	}
 	m_UserDataID = -1;
+	m_UserDataDoc = NULL;
+	m_PreviewDirty = false;
+	m_PreviewAllObjects = false;
+	m_PreviewObjectUID = 0;
+	m_KnownObjectUIDs.clear();
 }
 
 //---------------------------------------------------------------------------

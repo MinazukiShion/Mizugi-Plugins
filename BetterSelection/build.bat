@@ -1,0 +1,6 @@
+@echo off
+setlocal
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+if not defined SDK set SDK=D:\Mizuho\mqsdk\mqsdk491a\mqsdk
+cl /nologo /std:c++17 /EHsc /O2 /W4 /utf-8 /D "_WINDOWS" /LD /I "%SDK%" "%~dp0BetterSelection.cpp" "%SDK%\MQPlugin.cpp" "%SDK%\MQInit.cpp" "%SDK%\MQBasePlugin.cpp" "%SDK%\MQWidget.cpp" "%SDK%\MQSetting.cpp" /Fe"%~dp0BetterSelection.dll" /link /NOLOGO user32.lib
+exit /b %ERRORLEVEL%

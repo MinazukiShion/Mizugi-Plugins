@@ -1,0 +1,18 @@
+# Build intermediates (keep source, DLLs and release zips)
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.exe
+
+# Visual Studio output
+**/x64/
+**/Release/
+
+# Local build logs
+build_*.log
+build_output.txt
+
+# Local test binaries
+ImportFBX/tests/bin/

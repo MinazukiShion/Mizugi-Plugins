@@ -1,18 +1,15 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.6
+//   ImportFBX for Metasequoia  v1.9.3
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
 //     diffuse/alpha/bump texture paths.
-//     ByPolygon smoothing groups (3ds Max style) are reconstructed into
-//     SmoothingGroup-plugin face masks (soft-edge islands -> group bits);
-//     explicit edge smoothing or normal-derived sharp edges become creases.
-//     Transforms: Metasequoia's viewport does not evaluate hierarchical
-//     object TRS the way FBX/ufbx composes it (children of transformed
-//     empties render at the origin), so world transforms are baked into
-//     vertices (geometry_to_world) and every object's TRS is identity.
-//     Depth hierarchy is kept for object-panel organization only.
+//     Original ByPolygon masks are read before ufbx normalization; ByEdge state
+//     is restored independently; boolean smoothing is an approximate fallback.
+//     Authored split normals are transformed with the inverse-transpose matrix.
+//     Transforms: nodes retain local TRS and pivots; root unit/axis conversion
+//     is preserved. MQ meshes use world-space vertices/normals; local TRS retains editable axes.
 //     Install: Plugins\Import\ImportFBX.dll
 //
 //---------------------------------------------------------------------------
@@ -21,6 +18,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
+#include <stdint.h>
+#include <utility>
 #include <string>
 #include <vector>
 #include <map>
@@ -33,6 +33,16 @@
 #define SG_PLUGIN  0x7C49A2E1
 #define SG_EDGE_STATE_NAME "edge_state"
 #define SG_UDATA_NAME "sgmask"
+#define SG_PRIVATE_UV_INFO "uvmeta"
+#define SG_PRIMARY_UV_NAME "primaryuv"
+#define SG_PRIVATE_UV_FACE_PREFIX "uvset:"
+#define SG_PRIVATE_UV_MAX 16
+
+struct PrivateUVInfo {
+	uint32_t count;
+	uint32_t maxCorners;
+	wchar_t names[SG_PRIVATE_UV_MAX][64];
+};
 
 static void FBXLog(const char *fmt, ...)
 {
@@ -51,8 +61,9 @@ static std::wstring Utf8ToWide(const char *s)
 	if (!s || !*s) return L"";
 	int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
 	if (n <= 1) return L"";
-	std::wstring w((size_t)n - 1, 0);
+	std::wstring w((size_t)n, 0);
 	MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+	w.resize((size_t)n - 1);
 	return w;
 }
 
@@ -64,7 +75,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.6 (scene, multi-UV, textures, world-baked, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.3 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -82,25 +93,151 @@ struct FBXImportContext {
 	std::string fbxDir;
 	int edgeStateUid = -1;
 	int sgMaskUid = -1;
+	int privateMetaUid = -1;
+	int primaryNameUid = -1;
+	uint32_t maxFaceCorners = 0;
+	bool nativeMultiUV = false;
 	int sgIslandCount = 0;
 	int sgFaceCount = 0;
 	int meshCount = 0;
 	int nodeCount = 0;
 	int uvChannelCount = 0;
 	int textureCount = 0;
+	int rawMaskHitCount = 0, rawMaskMissCount = 0;
+	std::map<std::string, std::vector<std::vector<int32_t> > > rawSmoothingByGeometry;
+	std::map<std::string, size_t> rawSmoothingCursor;
 };
+
+struct RawFbxNode {
+	std::string name;
+	std::vector<std::string> strings;
+	std::vector<int32_t> intArray;
+	std::vector<RawFbxNode> children;
+};
+static uint32_t RawU32(const std::vector<unsigned char> &b, size_t p) {
+	return (uint32_t)b[p] | ((uint32_t)b[p+1]<<8) | ((uint32_t)b[p+2]<<16) | ((uint32_t)b[p+3]<<24);
+}
+static bool ParseRawFbxProperty(const std::vector<unsigned char> &b, size_t &p, size_t end, RawFbxNode &node) {
+	if (p >= end) return false;
+	unsigned char t = b[p++];
+	size_t n = 0;
+	switch (t){
+	case 'Y': n = 2; break;
+	case 'C': case 'B': n = 1; break;
+	case 'I': case 'F': n = 4; break;
+	case 'D': case 'L': n = 8; break;
+	case 'S': case 'R':
+		if (p+4 > end) return false;
+		n = RawU32(b,p); p += 4;
+		if (n > end-p) return false;
+		if (t == 'S') node.strings.emplace_back((const char*)&b[p], (size_t)n);
+		p += (size_t)n; return true;
+	case 'i': case 'f': case 'd': case 'l': case 'b': case 'c': {
+		if (p+12 > end) return false;
+		uint32_t count = RawU32(b,p), encoding = RawU32(b,p+4), bytes = RawU32(b,p+8); p += 12;
+		if (bytes > end-p) return false;
+		if (t == 'i' && node.name == "Smoothing" && encoding == 0 && bytes == (uint64_t)count*4ull && count < 10000000u){
+			node.intArray.reserve(count);
+			for (uint32_t i = 0; i < count; i++) node.intArray.push_back((int32_t)RawU32(b,p+(size_t)i*4));
+		}
+		p += (size_t)bytes; return true;
+	}
+	default: return false;
+	}
+	if (n > end-p) return false; p += n; return true;
+}
+static bool ParseRawFbxNode(const std::vector<unsigned char> &b, size_t &p, size_t limit, RawFbxNode &out, int depth = 0) {
+	if (depth > 64 || p+13 > limit) return false;
+	uint32_t endOffset = RawU32(b,p), propCount = RawU32(b,p+4), propBytes = RawU32(b,p+8);
+	if (propCount > propBytes) return false;
+	uint8_t nameLen = b[p+12]; p += 13;
+	if (nameLen == 0 || p+nameLen > limit || endOffset > limit || endOffset <= p) return false;
+	out.name.assign((const char*)&b[p], nameLen); p += nameLen;
+	size_t propEnd = p+(size_t)propBytes;
+	if (propEnd > limit || propEnd > endOffset) return false;
+	for (uint32_t i = 0; i < propCount; i++) if (!ParseRawFbxProperty(b,p,propEnd,out)) return false;
+	if (p != propEnd) return false;
+	if (endOffset > propEnd+13){
+		size_t childLimit = (size_t)endOffset-13;
+		while (p+13 <= childLimit){
+			bool zero = true; for (int z = 0; z < 13; z++) if (b[p+z]){ zero = false; break; }
+			if (zero){ p += 13; break; }
+			RawFbxNode child;
+			if (!ParseRawFbxNode(b,p,childLimit,child,depth+1)) return false;
+			out.children.push_back(std::move(child));
+		}
+		p = (size_t)endOffset;
+	}else p = (size_t)endOffset;
+	return true;
+}
+static std::string GeometryBaseName(const std::string &s) {
+	size_t p = s.find('\0'); return p == std::string::npos ? s : s.substr(0,p);
+}
+static void CollectRawSmoothing(const RawFbxNode &node, FBXImportContext &ctx) {
+	if (node.name == "Geometry" && !node.strings.empty()){
+		std::string geometryName = GeometryBaseName(node.strings[0]);
+		for (const RawFbxNode &layer : node.children) if (layer.name == "LayerElementSmoothing"){
+			bool byPolygon = false, direct = false; const std::vector<int32_t> *values = NULL;
+			for (const RawFbxNode &child : layer.children){
+				if (child.name == "MappingInformationType" && !child.strings.empty()) byPolygon = child.strings[0] == "ByPolygon";
+				if (child.name == "ReferenceInformationType" && !child.strings.empty()) direct = child.strings[0] == "Direct";
+				if (child.name == "Smoothing" && !child.intArray.empty()) values = &child.intArray;
+			}
+			if (byPolygon && direct && values) ctx.rawSmoothingByGeometry[geometryName].push_back(*values);
+		}
+	}
+	for (const RawFbxNode &child : node.children) CollectRawSmoothing(child,ctx);
+}
+static void LoadRawFbxSmoothing(const wchar_t *path, FBXImportContext &ctx) {
+	FILE *fp = _wfopen(path,L"rb"); if (!fp) return;
+	_fseeki64(fp,0,SEEK_END); __int64 sz = _ftelli64(fp); _fseeki64(fp,0,SEEK_SET);
+	if (sz < 27 || sz > 0xFFFFFFFFll){ fclose(fp); return; }
+	std::vector<unsigned char> bytes((size_t)sz);
+	if (fread(bytes.data(),1,bytes.size(),fp) != bytes.size()){ fclose(fp); return; }
+	fclose(fp);
+	static const unsigned char magic[20] = {'K','a','y','d','a','r','a',' ','F','B','X',' ','B','i','n','a','r','y',' ',' '};
+	if (memcmp(bytes.data(),magic,sizeof(magic)) != 0) return;
+	uint32_t version = RawU32(bytes,23);
+	if (version < 7000 || version >= 7500) return;
+	size_t pos = 27;
+	while (pos+13 <= bytes.size()){
+		bool zero = true; for (int z = 0; z < 13; z++) if (bytes[pos+z]){ zero = false; break; }
+		if (zero) break;
+		RawFbxNode node;
+		if (!ParseRawFbxNode(bytes,pos,bytes.size(),node)) break;
+		CollectRawSmoothing(node,ctx);
+	}
+}
+static const std::vector<int32_t> *RawMasksForMesh(FBXImportContext &ctx, const char *meshName, size_t faceCount) {
+	std::string key = GeometryBaseName(meshName ? meshName : "");
+	auto it = ctx.rawSmoothingByGeometry.find(key);
+	if (it == ctx.rawSmoothingByGeometry.end()){ ctx.rawMaskMissCount++; return NULL; }
+	size_t &cursor = ctx.rawSmoothingCursor[key];
+	for (size_t i = cursor; i < it->second.size(); i++){
+		if (it->second[i].size() == faceCount){ cursor = i+1; ctx.rawMaskHitCount++; return &it->second[i]; }
+	}
+	cursor = it->second.size(); ctx.rawMaskMissCount++; return NULL;
+}
 
 struct FBXEdgeImport {
 	int face, edge;
-	uint32_t a, b;
+	uint32_t a, b, mask;
 	ufbx_vec3 normalA, normalB;
+};
+struct FBXPendingNormal { int face, corner; MQPoint normal; };
+
+struct UVImportChannel {
+	const ufbx_uv_set *set;
+	UINT channel;
+	bool nativeAdded = false;
 };
 
 static double NormalDot(ufbx_vec3 a, ufbx_vec3 b)
 {
 	double al = sqrt(a.x*a.x + a.y*a.y + a.z*a.z);
 	double bl = sqrt(b.x*b.x + b.y*b.y + b.z*b.z);
-	if (al < 1e-12 || bl < 1e-12) return 1.0;
+	// A zero/invalid normal carries no evidence of smoothness.
+	if (al < 1e-12 || bl < 1e-12) return -1.0;
 	return (a.x*b.x + a.y*b.y + a.z*b.z) / (al*bl);
 }
 
@@ -133,6 +270,44 @@ static std::wstring TexturePathW(FBXImportContext &ctx, ufbx_texture *tex)
 	return L"";
 }
 
+static int StorePrivateUVs(FBXImportContext &ctx, MQObject obj, ufbx_mesh *mesh, std::vector<UVImportChannel> &uvSets, const std::vector<std::pair<int,size_t> > &mqFaces)
+{
+	if (ctx.privateMetaUid <= 0 || ctx.maxFaceCorners == 0) return 0;
+	if (ctx.maxFaceCorners > 4096){ FBXLog("private UV skipped: max face corners %u exceeds persistence limit 4096", ctx.maxFaceCorners); return 0; }
+	PrivateUVInfo info = {};
+	std::vector<UVImportChannel*> privateSets;
+	for (size_t ui = 0; ui < uvSets.size() && privateSets.size() < SG_PRIVATE_UV_MAX; ui++)
+		if (uvSets[ui].channel != 0 && !uvSets[ui].nativeAdded) privateSets.push_back(&uvSets[ui]);
+	if (privateSets.empty()) return 0;
+	info.maxCorners = ctx.maxFaceCorners;
+	size_t faceBytes = (size_t)ctx.maxFaceCorners * 2 * sizeof(float);
+	for (size_t pi = 0; pi < privateSets.size(); pi++){
+		UVImportChannel &ch = *privateSets[pi];
+		std::string name = ch.set->name.data ? ch.set->name.data : ("UVSet" + std::to_string(ch.channel));
+		std::string identifier = SG_PRIVATE_UV_FACE_PREFIX + name;
+		int uid = ctx.doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, identifier.c_str());
+		if (uid <= 0) uid = ctx.doc->CreateFaceUserData(SG_PRODUCT, SG_PLUGIN, identifier.c_str(), (int)faceBytes);
+		if (uid <= 0) continue;
+		wcsncpy(info.names[info.count], Utf8ToWide(name.c_str()).c_str(), 63);
+		obj->AllocFaceUserData(uid);
+		for (size_t mi = 0; mi < mqFaces.size(); mi++){
+			ufbx_face f = mesh->faces.data[mqFaces[mi].second];
+			std::vector<float> values((size_t)ctx.maxFaceCorners * 2, 0.0f);
+			for (int k = 0; k < (int)f.num_indices; k++){
+				size_t corner = f.index_begin + (size_t)(f.num_indices - 1 - k);
+				ufbx_vec2 uv = ufbx_get_vertex_vec2(&ch.set->vertex_uv, corner);
+				values[(size_t)k*2] = (float)uv.x;
+				values[(size_t)k*2+1] = (float)uv.y;
+			}
+			obj->SetFaceUserData(uid, mqFaces[mi].first, values.data());
+		}
+		info.count++;
+	}
+	if (info.count > 0){ obj->AllocUserData(ctx.privateMetaUid); obj->SetUserData(ctx.privateMetaUid, &info); }
+	FBXLog("private UV layers=%u max_corners=%u", info.count, ctx.maxFaceCorners);
+	return (int)info.count;
+}
+
 static int ImportMaterial(FBXImportContext &ctx, ufbx_material *mat)
 {
 	if (!mat) return -1;
@@ -151,7 +326,7 @@ static int ImportMaterial(FBXImportContext &ctx, ufbx_material *mat)
 		std::wstring p = TexturePathW(ctx, diffTex);
 		if (!p.empty()){
 			m->SetTextureName(p.c_str());
-			m->SetMappingType(MQMAPPING_TEXTURE);
+			m->SetMappingType(0);
 			ctx.textureCount++;
 			if (diffTex->uv_set.length)
 				m->SetTextureUVChannel(ChannelForUvSet(ctx, diffTex->uv_set.data));
@@ -185,29 +360,35 @@ static int ImportMaterial(FBXImportContext &ctx, ufbx_material *mat)
 	return index;
 }
 
-struct UVImportChannel {
-	const ufbx_uv_set *set;
-	UINT channel;
-};
-
-// World transforms are baked into vertices; every object's TRS is identity.
-// The depth hierarchy is preserved purely for object-panel organization.
+// Keep node pivots and parent/child editing semantics in MQ's local axes.
+// MQ draws raw vertices in world space; TRS is not a render-time scene graph.
+// Bake geometry_to_world into this mesh and normals, never into its children.
 static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 {
 	if (!node) return;
 	MQObject obj = MQ_CreateObject();
-	if (!obj) return;
+	if (!obj){
+		for (size_t ci = 0; ci < node->children.count; ++ci) ImportNode(ctx, node->children.data[ci], depth + 1);
+		return;
+	}
 	obj->SetName(node->name.data);
 	obj->SetDepth(depth);
 	obj->SetVisible(node->visible ? 15 : 0);
-	obj->SetTranslation(MQPoint(0, 0, 0));
-	obj->SetScaling(MQPoint(1, 1, 1));
-	obj->SetRotation(MQAngle(0, 0, 0));
+
+	ufbx_matrix local = node->node_depth < 2 ? node->node_to_world : node->node_to_parent;
+	ufbx_transform tr = ufbx_matrix_to_transform(&local);
+	ufbx_vec3 r = ufbx_quat_to_euler(tr.rotation, UFBX_ROTATION_ORDER_YXZ);
+	obj->SetTranslation(MQPoint(tr.translation.x, tr.translation.y, tr.translation.z));
+	obj->SetScaling(MQPoint(tr.scale.x, tr.scale.y, tr.scale.z));
+	obj->SetRotation(MQAngle(r.y, r.x, r.z)); // MQ: head=Y, pitch=X, bank=Z
 
 	ufbx_mesh *mesh = node->mesh;
+	std::vector<UVImportChannel> uvSets;
+	std::vector<std::pair<int,size_t> > mqFaces;
+	std::vector<FBXPendingNormal> pendingNormals;
+	ufbx_matrix normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
 	if (mesh){
 		// Register all UV sets before materials so texture UV bindings match.
-		std::vector<UVImportChannel> uvSets;
 		for (size_t ui = 0; ui < mesh->uv_sets.count; ui++){
 			const ufbx_uv_set *set = &mesh->uv_sets.data[ui];
 			if (!set->vertex_uv.exists) continue;
@@ -219,10 +400,16 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 					ctx.uvChannelByName[set->name.data] = 0; // first set name aliases default channel
 			}else{
 				ch.channel = ChannelForUvSet(ctx, set->name.data);
-				obj->AddUVChannel(ch.channel);
 			}
 			uvSets.push_back(ch);
 			ctx.uvChannelCount++;
+		}
+		if (!uvSets.empty() && uvSets[0].set->name.length && ctx.primaryNameUid > 0){
+			std::wstring primaryName = Utf8ToWide(uvSets[0].set->name.data);
+			wchar_t storedName[64] = {};
+			wcsncpy(storedName, primaryName.c_str(), 63);
+			obj->AllocUserData(ctx.primaryNameUid);
+			obj->SetUserData(ctx.primaryNameUid, storedName);
 		}
 
 		std::vector<int> matMap(mesh->materials.count, -1);
@@ -230,16 +417,22 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 			matMap[mi] = ImportMaterial(ctx, mesh->materials.data[mi]);
 
 		bool hasExplicitSmoothing = mesh->edge_smoothing.count > 0 && mesh->edge_smoothing.count == mesh->edges.count;
-		// ByPolygon smoothing (3ds Max-style groups): rebuild SmoothingGroup
-		// face masks from soft-edge islands instead of storing creases.
-		bool hasFaceSmoothing = !hasExplicitSmoothing && mesh->face_smoothing.count > 0 && mesh->face_smoothing.count == mesh->faces.count;
-		bool hasEdgeState = !hasFaceSmoothing && (hasExplicitSmoothing || mesh->vertex_normal.exists);
-		std::vector<std::pair<int,size_t> > mqFaces; // (MQ face id, FBX face index)
+		const std::vector<int32_t> *rawFaceMasks = RawMasksForMesh(ctx, mesh->name.data, mesh->faces.count);
+		bool hasRawFaceMasks = rawFaceMasks != NULL;
+		// ByPolygon, ByEdge and normal-discontinuity inference are independent
+		// sources. Raw masks always win over inferred creases; ByEdge is kept
+		// independently even when ByPolygon is also present.
+		bool hasFaceSmoothing = mesh->face_smoothing.count > 0 && mesh->face_smoothing.count == mesh->faces.count;
+		bool inferEdgeState = !hasRawFaceMasks && !hasExplicitSmoothing && !hasFaceSmoothing && mesh->vertex_normal.exists;
+		bool hasEdgeState = hasExplicitSmoothing || inferEdgeState;
+		if (hasRawFaceMasks) obj->AllocFaceUserData(ctx.sgMaskUid);
 		std::map<std::pair<uint32_t,uint32_t>, size_t> edgeMap;
 		std::map<std::pair<uint32_t,uint32_t>, std::vector<FBXEdgeImport> > edgeIncidents;
 		if (hasExplicitSmoothing){
 			for (size_t ei = 0; ei < mesh->edges.count; ei++){
-				uint32_t a = mesh->edges.data[ei].a, b = mesh->edges.data[ei].b;
+				ufbx_edge edge = mesh->edges.data[ei];
+				if (edge.a >= mesh->vertex_indices.count || edge.b >= mesh->vertex_indices.count) continue;
+				uint32_t a = mesh->vertex_indices.data[edge.a], b = mesh->vertex_indices.data[edge.b];
 				edgeMap[std::make_pair(std::min(a,b),std::max(a,b))] = ei;
 			}
 		}
@@ -265,6 +458,12 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 			int face = obj->AddFace(n, idx.data());
 			if (face < 0) continue;
 			mqFaces.push_back(std::make_pair(face, fi));
+			if (hasRawFaceMasks){
+				obj->AllocFaceUserData(ctx.sgMaskUid);
+				uint32_t rawMask = (uint32_t)(*rawFaceMasks)[fi];
+				obj->SetFaceUserData(ctx.sgMaskUid, face, &rawMask);
+				if (rawMask) ctx.sgFaceCount++;
+			}
 
 			if (fi < mesh->face_material.count){
 				int mi = mesh->face_material.data[fi];
@@ -279,57 +478,80 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 					MQCoordinate coord(uv.x, uv.y);
 					if (uvSets[ui].channel == 0)
 						obj->SetFaceCoordinate(face, k, coord);
-					else
-						obj->SetFaceChannelCoordinate(face, k, uvSets[ui].channel, coord);
 				}
-				if (hasEdgeState || hasFaceSmoothing){
+				// Restore authored split normals after MQ has generated defaults.
+				// Keep normals in world space; geometry_to_world uses inverse-transpose.
+				if (mesh->vertex_normal.exists){
+					ufbx_vec3 fn = ufbx_get_vertex_vec3(&mesh->vertex_normal, corner);
+					fn = ufbx_transform_direction(&normalMatrix, fn);
+					double fl = sqrt(fn.x*fn.x + fn.y*fn.y + fn.z*fn.z);
+					if (fl > 1e-20){
+						FBXPendingNormal pn; pn.face=face; pn.corner=k;
+						pn.normal=MQPoint((float)(fn.x/fl),(float)(fn.y/fl),(float)(fn.z/fl));
+						pendingNormals.push_back(pn);
+					}
+				}
+				if (hasExplicitSmoothing || hasRawFaceMasks || hasFaceSmoothing || inferEdgeState){
 					int mqEdge = (k - 1 + n) % n;
 					uint32_t a = (uint32_t)idx[k];
 					size_t nextCorner = f.index_begin + (size_t)((n - k) % n);
 					uint32_t b = mesh->vertex_indices.data[nextCorner];
 					std::pair<uint32_t,uint32_t> key = std::make_pair(std::min(a,b),std::max(a,b));
-					bool smooth = true;
+					FBXEdgeImport current;
+					current.face = face; current.edge = mqEdge; current.a = a; current.b = b;
+					current.mask = hasRawFaceMasks ? (uint32_t)(*rawFaceMasks)[fi] : 0u;
+					current.normalA.x=current.normalA.y=current.normalA.z=0.0;
+					current.normalB.x=current.normalB.y=current.normalB.z=0.0;
+					if (mesh->vertex_normal.exists){
+						current.normalA = ufbx_transform_direction(&normalMatrix, ufbx_get_vertex_vec3(&mesh->vertex_normal, corner));
+						current.normalB = ufbx_transform_direction(&normalMatrix, ufbx_get_vertex_vec3(&mesh->vertex_normal, nextCorner));
+					}
+					auto &incidents = edgeIncidents[key];
 					if (hasExplicitSmoothing){
+							bool smooth = false; // missing topology mapping is conservatively hard
 						auto edge = edgeMap.find(key);
-						if (edge != edgeMap.end()) smooth = mesh->edge_smoothing.data[edge->second];
-					}else{
-						FBXEdgeImport current;
-						current.face = face; current.edge = mqEdge; current.a = a; current.b = b;
-						current.normalA = ufbx_get_vertex_vec3(&mesh->vertex_normal, corner);
-						current.normalB = ufbx_get_vertex_vec3(&mesh->vertex_normal, nextCorner);
-						auto &incidents = edgeIncidents[key];
-						for (size_t pi = 0; pi < incidents.size(); pi++){
+						if (edge != edgeMap.end()) smooth = mesh->edge_smoothing.data[edge->second] != 0;
+						obj->SetFaceEdgeCrease(face, mqEdge, smooth ? 0.0f : 1.0f);
+					}else if (inferEdgeState){
+						bool smooth = true;
+						for (size_t pi = 0; pi < incidents.size(); ++pi){
 							const FBXEdgeImport &prior = incidents[pi];
 							double dotA = a == prior.a ? NormalDot(current.normalA, prior.normalA) : NormalDot(current.normalA, prior.normalB);
 							double dotB = b == prior.b ? NormalDot(current.normalB, prior.normalB) : NormalDot(current.normalB, prior.normalA);
 							if (dotA < 0.9999 || dotB < 0.9999){ smooth = false; break; }
 						}
-						if (!hasFaceSmoothing){
-							for (size_t pi = 0; pi < incidents.size(); pi++)
-								if (!smooth) obj->SetFaceEdgeCrease(incidents[pi].face, incidents[pi].edge, 1.0f);
-						}
-						incidents.push_back(current);
-					}
-					if (!hasFaceSmoothing)
+						if (!smooth) for (size_t pi = 0; pi < incidents.size(); ++pi)
+							obj->SetFaceEdgeCrease(incidents[pi].face, incidents[pi].edge, 1.0f);
 						obj->SetFaceEdgeCrease(face, mqEdge, smooth ? 0.0f : 1.0f);
+					}
+					incidents.push_back(current);
 				}
 			}
 		}
-		if (hasFaceSmoothing && !mqFaces.empty()){
-			// Per-edge softness from custom/generated normals (ufbx generated
-			// normals respect smoothing groups, so this also works for Max
-			// files that carry no custom normals).
+		if (hasRawFaceMasks){
+			// Exact original masks have already been restored above. Do not infer
+			// extra hard edges from normals: that would overwrite SG semantics.
+			// If ByEdge was also present, its explicit creases were applied in the
+			// face loop and remain an independent override.
+		}else if (hasFaceSmoothing && !mqFaces.empty()){
+			// Boolean ByPolygon smoothing is only a fallback for original masks.
+			// If ByEdge also exists, it remains the authoritative edge relation.
 			std::map<std::pair<uint32_t,uint32_t>, bool> edgeSoft;
 			for (std::map<std::pair<uint32_t,uint32_t>, std::vector<FBXEdgeImport> >::iterator kv = edgeIncidents.begin(); kv != edgeIncidents.end(); ++kv){
 				bool soft = true;
 				const std::vector<FBXEdgeImport> &inc = kv->second;
-				for (size_t i = 0; i < inc.size() && soft; i++)
-					for (size_t j = i + 1; j < inc.size(); j++){
-						const FBXEdgeImport &A = inc[i], &B = inc[j];
-						double dotA = A.a == B.a ? NormalDot(A.normalA, B.normalA) : NormalDot(A.normalA, B.normalB);
-						double dotB = A.b == B.b ? NormalDot(A.normalB, B.normalB) : NormalDot(A.normalB, B.normalA);
-						if (dotA < 0.9999 || dotB < 0.9999){ soft = false; break; }
-					}
+				if (hasExplicitSmoothing){
+					auto edge = edgeMap.find(kv->first);
+					if (edge != edgeMap.end()) soft = mesh->edge_smoothing.data[edge->second] != 0;
+				}else if (mesh->vertex_normal.exists){
+					for (size_t i = 0; i < inc.size() && soft; i++)
+						for (size_t j = i + 1; j < inc.size(); j++){
+							const FBXEdgeImport &A = inc[i], &B = inc[j];
+							double dotA = A.a == B.a ? NormalDot(A.normalA, B.normalA) : NormalDot(A.normalA, B.normalB);
+							double dotB = A.b == B.b ? NormalDot(A.normalB, B.normalB) : NormalDot(A.normalB, B.normalA);
+							if (dotA < 0.9999 || dotB < 0.9999){ soft = false; break; }
+						}
+				}
 				edgeSoft[kv->first] = soft;
 			}
 			// Union smoothing-true faces over soft edges into islands.
@@ -377,6 +599,7 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 			for (size_t i = 0; i < order.size(); i++) order[i] = (int)i;
 			std::sort(order.begin(), order.end(), [&](int a, int b){ return islandFaces[a].size() > islandFaces[b].size(); });
 			std::vector<int> islandBit(islandFaces.size(), -1);
+			int overflowIslands = 0;
 			for (size_t oi = 0; oi < order.size(); oi++){
 				int isl = order[oi];
 				unsigned int used = 0;
@@ -384,7 +607,9 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 					if (islandBit[*nb] >= 0) used |= (1u << islandBit[*nb]);
 				int bit = 0; while (bit < 32 && (used & (1u << bit))) bit++;
 				islandBit[isl] = bit < 32 ? bit : -1;
+				if (bit >= 32) overflowIslands++;
 			}
+			if (overflowIslands) FBXLog("WARN: boolean face-smoothing fallback has %d islands beyond the 32-group limit; those masks are zero", overflowIslands);
 			// Write masks: smoothing-false faces stay 0 (Max faceted semantics).
 			obj->AllocFaceUserData(ctx.sgMaskUid);
 			for (size_t i = 0; i < mqFaces.size(); i++){
@@ -401,10 +626,35 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 			ctx.sgIslandCount += (int)islandFaces.size();
 		}
 		obj->UpdateNormal();
+		// Generate defaults first; then restore explicit FBX corner normals.
+		for (const FBXPendingNormal &pn : pendingNormals)
+			obj->SetFaceVertexNormal(pn.face, pn.corner, MQOBJECT_NORMAL_FIX, pn.normal);
+		obj->UpdateNormal(); // notify MQ after fixed split normals are restored
 		ctx.meshCount++;
 	}
 
 	ctx.doc->AddObject(obj);
+	obj = ctx.doc->GetObject(ctx.doc->GetObjectCount() - 1);
+	if (mesh){
+		for (size_t ui = 0; ui < uvSets.size(); ui++){
+			if (uvSets[ui].channel == 0 || !ctx.nativeMultiUV) continue;
+			bool active = obj->ActivateUVChannel(uvSets[ui].channel);
+			bool added = obj->AddUVChannel(uvSets[ui].channel);
+			uvSets[ui].nativeAdded = added;
+			FBXLog("uvset %s channel=%u activate=%d add_in_document=%d", uvSets[ui].set->name.data, uvSets[ui].channel, active ? 1 : 0, added ? 1 : 0);
+			if (!added) continue;
+			for (size_t mi = 0; mi < mqFaces.size(); mi++){
+				int face = mqFaces[mi].first;
+				ufbx_face f = mesh->faces.data[mqFaces[mi].second];
+				for (int k = 0; k < (int)f.num_indices; k++){
+					size_t corner = f.index_begin + (size_t)(f.num_indices - 1 - k);
+					ufbx_vec2 uv = ufbx_get_vertex_vec2(&uvSets[ui].set->vertex_uv, corner);
+					obj->SetFaceChannelCoordinate(face, k, uvSets[ui].channel, MQCoordinate(uv.x, uv.y));
+				}
+			}
+		}
+		StorePrivateUVs(ctx, obj, mesh, uvSets, mqFaces);
+	}
 	obj->SetDepth(depth);
 	ctx.nodeCount++;
 	for (size_t ci = 0; ci < node->children.count; ci++)
@@ -418,7 +668,11 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 
 	ufbx_load_opts opts = {0};
 	opts.target_unit_meters = 1.0f;
-	opts.generate_missing_normals = true; // respects smoothing groups
+	opts.geometry_transform_handling = UFBX_GEOMETRY_TRANSFORM_HANDLING_MODIFY_GEOMETRY;
+	opts.pivot_handling = UFBX_PIVOT_HANDLING_ADJUST_TO_ROTATION_PIVOT;
+	opts.space_conversion = UFBX_SPACE_CONVERSION_ADJUST_TRANSFORMS;
+	opts.inherit_mode_handling = UFBX_INHERIT_MODE_HANDLING_HELPER_NODES;
+	opts.generate_missing_normals = false; // keep authored normals distinct from MQ-generated defaults
 	ufbx_error err;
 	ufbx_scene *scene = ufbx_load_file(path, &opts, &err);
 	FBXLog("load %s -> scene=%p", path, (void*)scene);
@@ -427,6 +681,9 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 
 	FBXImportContext ctx;
 	ctx.doc = doc;
+	LoadRawFbxSmoothing(filename, ctx);
+	ctx.nativeMultiUV = doc->GetMaxUVChannelNum() > 1;
+	FBXLog("max UV channels reported=%d", doc->GetMaxUVChannelNum());
 	{
 		std::string p = path;
 		size_t slash = p.find_last_of("\\/");
@@ -438,13 +695,26 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 	ctx.sgMaskUid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
 	if (ctx.sgMaskUid <= 0)
 		ctx.sgMaskUid = doc->CreateFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME, sizeof(unsigned int));
+	ctx.privateMetaUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_PRIVATE_UV_INFO);
+	if (ctx.privateMetaUid <= 0)
+		ctx.privateMetaUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_PRIVATE_UV_INFO, sizeof(PrivateUVInfo));
+	ctx.primaryNameUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_PRIMARY_UV_NAME);
+	if (ctx.primaryNameUid <= 0)
+		ctx.primaryNameUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_PRIMARY_UV_NAME, sizeof(wchar_t) * 64);
+	for (size_t mi = 0; mi < scene->meshes.count; mi++){
+		ufbx_mesh *mesh = scene->meshes.data[mi];
+		if (!mesh) continue;
+		for (size_t fi = 0; fi < mesh->faces.count; fi++)
+			ctx.maxFaceCorners = std::max(ctx.maxFaceCorners, mesh->faces.data[fi].num_indices);
+	}
 	if (scene->root_node){
 		for (size_t ni = 0; ni < scene->root_node->children.count; ni++)
 			ImportNode(ctx, scene->root_node->children.data[ni], 0);
 	}
-	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d",
+	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d",
 	       ctx.nodeCount, ctx.meshCount, doc->GetObjectCount(), (int)ctx.materials.size(),
-	       ctx.uvChannelCount, ctx.textureCount, ctx.sgIslandCount, ctx.sgFaceCount);
+	       ctx.uvChannelCount, ctx.textureCount, ctx.sgIslandCount, ctx.sgFaceCount,
+	       ctx.rawMaskHitCount, ctx.rawMaskMissCount);
 	ufbx_free_scene(scene);
 	return ctx.meshCount > 0 ? TRUE : FALSE;
 }

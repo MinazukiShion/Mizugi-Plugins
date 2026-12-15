@@ -274,8 +274,7 @@ def validate(path):
             edges=first(g,'Edges')
             if edges and any(i<0 or i>=corner_count for i in pval(edges,0,[])):
                 errors.append("Geometry %s Edges index out of range" % geom)
-            smnode=first(g,'LayerElementSmoothing')
-            if smnode:
+            for smnode in children(g,'LayerElementSmoothing'):
                 sm=pval(first(smnode,'Smoothing'),0,[])
                 smap=pval(first(smnode,'MappingInformationType'))
                 sref=pval(first(smnode,'ReferenceInformationType'))
@@ -284,11 +283,9 @@ def validate(path):
                 if sref!='Direct' or smap not in ('ByEdge','ByPolygon'):
                     errors.append("Geometry %s smoothing must be ByEdge or ByPolygon/Direct (got %s/%s)" % (geom,smap,sref))
                 elif smap=='ByPolygon':
-                    # 3ds Max smoothing groups: one 32-bit group bitmask per polygon.
                     if len(sm)!=polygon_count:
                         errors.append("Geometry %s smoothing count %d does not match polygon count %d" % (geom,len(sm),polygon_count))
                 else:
-                    # Crease-only path: 0/1 hard-edge flag per edge.
                     if edges is None or len(sm)!=len(pval(edges,0,[])):
                         errors.append("Geometry %s smoothing count %d does not match Edges count" % (geom,len(sm)))
                     elif any(v not in (0,1) for v in sm):

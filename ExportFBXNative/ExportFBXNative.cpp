@@ -1,12 +1,9 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.4
+// ExportFBXNative for Metasequoia v2.7
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
-// per-corner smooth normals, all available UV channels, and edge indices.
-// Smoothing-group masks are written as ByPolygon 32-bit bitmasks (3ds Max reads
-// them directly as smoothing groups) AND the unified crease+SG shading is baked
-// into custom split normals (LayerElementNormal), so hard edges survive in any
-// importer; crease-only meshes fall back to ByEdge 0/1 (Blender sharp edges).
+// per-corner normals, all available UV channels, and edge indices.
+// Export presets separate editable ByEdge/ByPolygon data from locked appearance normals.
 // Material textures (diffuse/alpha/bump) are exported as external file
 // references (Video + Texture nodes) with UV set binding.
 //---------------------------------------------------------------------------
@@ -28,11 +25,16 @@
 #include "MQ3DLib.h"
 
 static const uint64_t FBX_MAX_OFFSET = 0xFFFFFFFFull;
-static const double MQ_TO_FBX_UNIT_SCALE = 1.0; // Scene coordinates are meters, matching ImportFBX.
+static const double MQ_TO_FBX_UNIT_SCALE = 1.0; // Metasequoia coordinates are meters; FBX declares 100 cm per unit.
 static const DWORD SG_PRODUCT = 0x53473031;
 static const DWORD SG_PLUGIN = 0x7C49A2E1;
 static const char *SG_UDATA_NAME = "sgmask";
 static const char *SG_EDGE_STATE_NAME = "edge_state";
+static const char *SG_PRIVATE_UV_INFO = "uvmeta";
+static const char *SG_PRIMARY_UV_NAME = "primaryuv";
+static const char *SG_PRIVATE_UV_FACE_PREFIX = "uvset:";
+static const uint32_t SG_PRIVATE_UV_MAX = 16;
+struct PrivateUVInfo { uint32_t count,maxCorners; wchar_t names[SG_PRIVATE_UV_MAX][64]; };
 
 class FbxWriter {
 public:
@@ -247,6 +249,8 @@ static void WriteTexture(FbxWriter &w,const TextureSlotData &t,const std::string
     PBool(w,"UseMaterial",true);
     w.End(true);
     w.Begin("Media");w.PropStr("Video::"+t.videoNodeName);w.End();
+    w.Begin("Filename");w.PropStr(MQEncoding::WideToUtf8(t.absolute.c_str()));w.End();
+    w.Begin("RelativeFilename");w.PropStr(MQEncoding::WideToUtf8(t.relative.c_str()));w.End();
     w.End(true);
 }
 static void WriteVideo(FbxWriter &w,int64_t id,const std::string &nodeName,const std::string &absPath,const std::string &relPath){
@@ -259,7 +263,27 @@ static void WriteVideo(FbxWriter &w,int64_t id,const std::string &nodeName,const
     w.End(true);
 }
 
-struct UVSetData { UINT id; std::string name; bool valid; std::vector<double> uv; std::vector<int32_t> indices; UVSetData():id(0),valid(true){} };
+struct UVSetData {
+    UINT id; std::string name; bool valid; std::vector<double> uv; std::vector<int32_t> indices;
+    bool privateUV; int privateUid; uint32_t maxCorners;
+    UVSetData():id(0),valid(true),privateUV(false),privateUid(-1),maxCorners(0){}
+};
+enum class FBXPreset { Universal = 0, MaxSG = 1, LockedAppearance = 2 };
+struct FBXExportOptions {
+    FBXPreset preset;
+    bool writeByEdge;
+    bool writeByPolygon;
+    bool writeCustomNormals;
+};
+static FBXExportOptions MakeFBXOptions(int index) {
+    FBXExportOptions o = {};
+    o.preset = index == 1 ? FBXPreset::MaxSG : (index == 2 ? FBXPreset::LockedAppearance : FBXPreset::Universal);
+    o.writeByEdge = o.preset == FBXPreset::Universal;
+    o.writeByPolygon = o.preset != FBXPreset::LockedAppearance;
+    o.writeCustomNormals = o.preset == FBXPreset::LockedAppearance;
+    return o;
+}
+
 struct MeshData {
     MQObject obj; int sourceIndex; bool hasMesh; std::string name;
     int64_t modelId,geomId,attributeId; MQPoint scale,trans; MQAngle rot;
@@ -393,11 +417,19 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
     m.obj=sceneObj;m.sourceIndex=sourceIndex;m.name=SafeName(sceneObj->GetNameW(),("Object"+std::to_string(sourceIndex)).c_str());
     m.scale=sceneObj->GetScaling();m.rot=sceneObj->GetRotation();m.trans=sceneObj->GetTranslation()*(float)MQ_TO_FBX_UNIT_SCALE;
     if(!Finite(m.scale.x)||!Finite(m.scale.y)||!Finite(m.scale.z)||!Finite(m.trans.x)||!Finite(m.trans.y)||!Finite(m.trans.z)||!Finite(m.rot.head)||!Finite(m.rot.pich)||!Finite(m.rot.bank))return false;
+    // MQ stores raw vertices in world space. FBX consumers apply the Model's
+    // TRS, so write local vertices or every non-identity axis is applied twice.
+    MQMatrix global,globalInverse;
+    doc->GetGlobalMatrix(sceneObj,global);doc->GetGlobalInverseMatrix(sceneObj,globalInverse);
+    for(int r=0;r<4;r++)for(int c=0;c<4;c++)if(!Finite(global.d[r][c])||!Finite(globalInverse.d[r][c]))return false;
+    // Normals are covectors: n_local = n_world * transpose(global).
+    // This is the inverse-transpose counterpart of world-to-local positions.
+    MQMatrix normalToLocal=global.GetTranspose3();
     int nv=obj->GetVertexCount(),nf=obj->GetFaceCount();
     if(nv<=0||nf<=0){m.hasMesh=false;return true;}
     m.vertices.reserve((size_t)nv*3);
     for(int i=0;i<nv;i++){
-        MQPoint p=obj->GetVertex(i)*(float)MQ_TO_FBX_UNIT_SCALE;double x=p.x,y=p.y,z=p.z;
+        MQPoint p=obj->GetVertex(i)*globalInverse*(float)MQ_TO_FBX_UNIT_SCALE;double x=p.x,y=p.y,z=p.z;
         if(!Finite(x)||!Finite(y)||!Finite(z))return false;
         m.vertices.push_back(x);m.vertices.push_back(y);m.vertices.push_back(z);
         if(i==0){m.bboxMin[0]=m.bboxMax[0]=x;m.bboxMin[1]=m.bboxMax[1]=y;m.bboxMin[2]=m.bboxMax[2]=z;}
@@ -405,15 +437,31 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
     }
     std::vector<UINT> channels;int channelCount=obj->GetUVChannelNum();
     for(int i=0;i<channelCount;i++){UINT id=0;if(obj->GetUVChannel(i,id)){if(std::find(channels.begin(),channels.end(),id)==channels.end())channels.push_back(id);}}
+    int primaryNameUid=doc->FindObjectUserData(SG_PRODUCT,SG_PLUGIN,SG_PRIMARY_UV_NAME);
     for(size_t i=0;i<channels.size();i++){
-        UVSetData u;u.id=channels[i];std::wstring wn=doc->GetUVChannelName(u.id);u.name=SafeName(wn,("UVSet"+std::to_string((unsigned long long)u.id)).c_str());m.uvSets.push_back(u);
+        UVSetData u;u.id=channels[i];std::wstring wn=doc->GetUVChannelName(u.id);
+        if(u.id==0&&wn.empty()&&primaryNameUid>0){wchar_t primaryName[64]={};if(sceneObj->GetUserData(primaryNameUid,primaryName)){primaryName[63]=0;wn=primaryName;}}
+        u.name=SafeName(wn,("UVSet"+std::to_string((unsigned long long)u.id)).c_str());m.uvSets.push_back(u);
+    }
+    int privateMetaUid=doc->FindObjectUserData(SG_PRODUCT,SG_PLUGIN,SG_PRIVATE_UV_INFO);
+    PrivateUVInfo privateInfo={};
+    if(privateMetaUid>0&&sceneObj->GetUserData(privateMetaUid,&privateInfo)){
+        for(uint32_t pi=0;pi<privateInfo.count&&pi<SG_PRIVATE_UV_MAX;pi++){
+            std::string name=MQEncoding::WideToUtf8(privateInfo.names[pi]);
+            if(name.empty())continue;
+            std::string identifier=SG_PRIVATE_UV_FACE_PREFIX+name;
+            int uid=doc->FindFaceUserData(SG_PRODUCT,SG_PLUGIN,identifier.c_str());
+            if(uid<=0)continue;
+            UVSetData u;u.name=name;u.privateUV=true;u.privateUid=uid;u.maxCorners=privateInfo.maxCorners;
+            m.uvSets.push_back(u);
+        }
     }
 
     int edgeUid=doc->FindObjectUserData(SG_PRODUCT,SG_PLUGIN,SG_EDGE_STATE_NAME);
     char edgeState=0;
     if(edgeUid>0&&sceneObj->GetUserData(edgeUid,&edgeState)&&edgeState)m.smoothingMode|=1;
     int smoothingUid=doc->FindFaceUserData(SG_PRODUCT,SG_PLUGIN,SG_UDATA_NAME);
-    if(smoothingUid>0)m.smoothingMode|=2;
+    bool hasSGData=false;
     struct EdgeIncident { std::vector<uint32_t> masks; std::vector<char> sharp; };
     std::map<std::pair<int,int>,int32_t> edgeMap;
     std::vector<EdgeIncident> edgeIncidents;
@@ -426,19 +474,24 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
         bool valid=true;for(int k=0;k<n;k++)if(vi[k]<0||vi[k]>=nv){valid=false;break;}if(!valid)return false;
         int mat=obj->GetFaceMaterial(fi);if(mat<0||mat>=doc->GetMaterialCount())mat=-1;
         if(std::find(m.usedMaterials.begin(),m.usedMaterials.end(),mat)==m.usedMaterials.end())m.usedMaterials.push_back(mat);
-        uint32_t faceMask=0;if(m.smoothingMode&2)obj->GetFaceUserData(smoothingUid,fi,&faceMask);
+        uint32_t faceMask=0;if(smoothingUid>0 && obj->GetFaceUserData(smoothingUid,fi,&faceMask))hasSGData=true;
         int32_t localCorner=(int32_t)m.polygonIndices.size();
         for(int k=0;k<n;k++){
             int originalCorner=n-1-k;int v=vi[originalCorner];
             m.polygonIndices.push_back(k==n-1?-(v+1):v);
-            MQPoint q=normals.Get(fi,originalCorner);q.normalize();double nx=q.x,ny=q.y,nz=q.z;
+            MQPoint q=normalToLocal.Mult3(normals.Get(fi,originalCorner));q.normalize();double nx=q.x,ny=q.y,nz=q.z;
             double len=sqrt(nx*nx+ny*ny+nz*nz);if(len>1e-20){nx/=len;ny/=len;nz/=len;}else{nx=ny=nz=0;}
             m.normals.push_back(nx);m.normals.push_back(ny);m.normals.push_back(nz);
             for(size_t ui=0;ui<m.uvSets.size();ui++){
-                MQCoordinate uv(0,0);if(!obj->GetFaceChannelCoordinate(fi,originalCorner,m.uvSets[ui].id,uv)){m.uvSets[ui].valid=false;uv=MQCoordinate(0,0);}
+                UVSetData &u=m.uvSets[ui];MQCoordinate uv(0,0);bool read=false;
+                if(u.privateUV){
+                    std::vector<float> values((size_t)u.maxCorners*2,0.0f);
+                    read=originalCorner<(int)u.maxCorners&&obj->GetFaceUserData(u.privateUid,fi,values.data());
+                    if(read){uv.u=values[(size_t)originalCorner*2];uv.v=values[(size_t)originalCorner*2+1];}
+                }else read=obj->GetFaceChannelCoordinate(fi,originalCorner,u.id,uv);
+                if(!read){u.valid=false;uv=MQCoordinate(0,0);}
                 if(!Finite(uv.u)||!Finite(uv.v))return false;
-                m.uvSets[ui].uv.push_back(uv.u);m.uvSets[ui].uv.push_back(uv.v);
-                m.uvSets[ui].indices.push_back((int32_t)m.uvSets[ui].indices.size());
+                u.uv.push_back(uv.u);u.uv.push_back(uv.v);u.indices.push_back((int32_t)u.indices.size());
             }
             int a=v;
             int previousCorner=(originalCorner-1+n)%n;
@@ -450,12 +503,13 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
                 m.edges.push_back(localCorner+k);edgeIncidents.push_back(EdgeIncident());
             }else edgeIndex=found->second;
             if(m.smoothingMode&1)edgeIncidents[edgeIndex].sharp.push_back(obj->GetFaceEdgeCrease(fi,previousCorner)>=0.5f?1:0);
-            if(m.smoothingMode&2)edgeIncidents[edgeIndex].masks.push_back(faceMask);
+            if(smoothingUid>0)edgeIncidents[edgeIndex].masks.push_back(faceMask);
         }
         m.faceMaterials.push_back(mat);
         m.faceMasks.push_back((int32_t)faceMask);
     }
     if(m.polygonIndices.empty()){m.hasMesh=false;return true;}
+    if(hasSGData)m.smoothingMode|=2;
     if(m.smoothingMode){
         m.smoothing.reserve(edgeIncidents.size());
         for(size_t i=0;i<edgeIncidents.size();i++){
@@ -464,98 +518,12 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
             if(m.smoothingMode&1){
                 for(size_t j=0;j<edgeIncidents[i].sharp.size();j++)if(edgeIncidents[i].sharp[j]){smooth=false;break;}
             }
-            if(smooth&&(m.smoothingMode&2)){
-                if(m.smoothingMode&1){
-                    // Crease+SG combined: only faces assigned to at least one group
-                    // impose sharpness; unassigned faces defer to crease marks.
-                    for(size_t a=0;a<edgeIncidents[i].masks.size()&&smooth;a++)
-                        for(size_t b=a+1;b<edgeIncidents[i].masks.size();b++)
-                            if(edgeIncidents[i].masks[a]!=0&&edgeIncidents[i].masks[b]!=0&&(edgeIncidents[i].masks[a]&edgeIncidents[i].masks[b])==0){smooth=false;break;}
-                }else{
-                    // SG-only: no shared group (including unassigned faces) means sharp.
-                    for(size_t a=0;a<edgeIncidents[i].masks.size()&&smooth;a++)
-                        for(size_t b=a+1;b<edgeIncidents[i].masks.size();b++)
-                            if((edgeIncidents[i].masks[a]&edgeIncidents[i].masks[b])==0){smooth=false;break;}
-                }
+            if(smooth&&!(m.smoothingMode&1)&&(m.smoothingMode&2)){
+                for(size_t a=0;a<edgeIncidents[i].masks.size()&&smooth;a++)
+                    for(size_t b=a+1;b<edgeIncidents[i].masks.size();b++)
+                        if((edgeIncidents[i].masks[a]&edgeIncidents[i].masks[b])==0){smooth=false;break;}
             }
             m.smoothing.push_back(smooth?1:0);
-        }
-    }
-    if(m.smoothingMode){
-        // Recompute per-corner normals from the unified hard-edge rule, so the
-        // exact crease/SG shading is stored as custom split normals alongside
-        // the smoothing layer (3ds Max gets editable groups AND exact shading;
-        // Blender reads the custom normals directly).
-        int nc=(int)m.polygonIndices.size();
-        std::vector<int> cornerVert(nc);std::vector<int> faceStart;std::vector<int> faceCount;
-        std::vector<double> faceNrm;
-        int fStart=0;
-        for(int c=0;c<nc;c++){
-            int raw=m.polygonIndices[c];int v=(raw<0)?-(raw+1):raw;cornerVert[c]=v;
-            if(raw<0){
-                int cnt=c-fStart+1;faceStart.push_back(fStart);faceCount.push_back(cnt);
-                double nx=0,ny=0,nz=0; // Newell's method, robust for n-gons
-                for(int k=0;k<cnt;k++){
-                    int c1=faceStart.back()+k,c2=faceStart.back()+(k+1)%cnt;
-                    double x1=m.vertices[cornerVert[c1]*3],y1=m.vertices[cornerVert[c1]*3+1],z1=m.vertices[cornerVert[c1]*3+2];
-                    double x2=m.vertices[cornerVert[c2]*3],y2=m.vertices[cornerVert[c2]*3+1],z2=m.vertices[cornerVert[c2]*3+2];
-                    nx+=(y1-y2)*(z1+z2);ny+=(z1-z2)*(x1+x2);nz+=(x1-x2)*(y1+y2);
-                }
-                double l=sqrt(nx*nx+ny*ny+nz*nz);if(l>1e-20){nx/=l;ny/=l;nz/=l;}else{nx=0;ny=1;nz=0;}
-                faceNrm.push_back(nx);faceNrm.push_back(ny);faceNrm.push_back(nz);
-                fStart=c+1;
-            }
-        }
-        int nf2=(int)faceStart.size();
-        std::vector<int> cornerFace(nc);
-        for(int f=0;f<nf2;f++)for(int k=0;k<faceCount[f];k++)cornerFace[faceStart[f]+k]=f;
-        std::vector<std::vector<int> > vertCorners((size_t)nv);
-        for(int c=0;c<nc;c++)vertCorners[cornerVert[c]].push_back(c);
-        // edge index by vertex pair, aligned with m.smoothing
-        std::map<std::pair<int,int>,int> eIdx;
-        for(size_t e=0;e<m.edges.size();e++){
-            int c=m.edges[e];int f=cornerFace[c];
-            int c2=faceStart[f]+(c-faceStart[f]+1)%faceCount[f];
-            int a=cornerVert[c],b=cornerVert[c2];
-            eIdx[std::make_pair(std::min(a,b),std::max(a,b))]=(int)e;
-        }
-        for(int v=0;v<nv;v++){
-            const std::vector<int> &cs=vertCorners[v];if(cs.empty())continue;
-            std::map<int,int> parent;
-            for(size_t i=0;i<cs.size();i++){int f=cornerFace[cs[i]];parent[f]=f;}
-            // neighbor links at v: other endpoint -> incident faces (at v)
-            std::map<int,std::vector<int> > link;
-            for(size_t i=0;i<cs.size();i++){
-                int c=cs[i];int f=cornerFace[c];int off=c-faceStart[f];int cnt=faceCount[f];
-                int cPrev=faceStart[f]+(off-1+cnt)%cnt;
-                int cNext=faceStart[f]+(off+1)%cnt;
-                link[cornerVert[cPrev]].push_back(f);
-                link[cornerVert[cNext]].push_back(f);
-            }
-            for(std::map<int,std::vector<int> >::iterator kv=link.begin();kv!=link.end();++kv){
-                if(kv->second.size()<2)continue;
-                std::map<std::pair<int,int>,int>::iterator it=eIdx.find(std::make_pair(std::min(v,kv->first),std::max(v,kv->first)));
-                if(it==eIdx.end())continue;
-                if(!m.smoothing[it->second])continue; // hard edge: faces stay split
-                for(size_t j=1;j<kv->second.size();j++){
-                    int ra=kv->second[0];while(parent[ra]!=ra)ra=parent[ra];
-                    int rb=kv->second[j];while(parent[rb]!=rb)rb=parent[rb];
-                    if(ra!=rb)parent[rb]=ra;
-                }
-            }
-            std::map<int,std::vector<double> > sum;
-            for(size_t i=0;i<cs.size();i++){
-                int f=cornerFace[cs[i]];int r=f;while(parent[r]!=r)r=parent[r];
-                std::vector<double> &s=sum[r];if(s.empty())s.assign(3,0.0);
-                s[0]+=faceNrm[f*3];s[1]+=faceNrm[f*3+1];s[2]+=faceNrm[f*3+2];
-            }
-            for(size_t i=0;i<cs.size();i++){
-                int c=cs[i];int f=cornerFace[c];int r=f;while(parent[r]!=r)r=parent[r];
-                std::vector<double> &s=sum[r];
-                double l=sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2]);
-                double nx=0,ny=1,nz=0;if(l>1e-20){nx=s[0]/l;ny=s[1]/l;nz=s[2]/l;}
-                m.normals[c*3]=nx;m.normals[c*3+1]=ny;m.normals[c*3+2]=nz;
-            }
         }
     }
     m.uvSets.erase(std::remove_if(m.uvSets.begin(),m.uvSets.end(),[](const UVSetData &u){return !u.valid;}),m.uvSets.end());
@@ -574,33 +542,81 @@ static void WriteModelProperties(FbxWriter &w,const MeshData &m){
     w.End(true);
 }
 
-static void WriteGeometry(FbxWriter &w,const MeshData &m){
-    w.Begin("Geometry");w.PropI64(m.geomId);w.PropStr(ObjName(m.name,"Geometry"));w.PropStr("Mesh");
+static void WriteNormalLayer(FbxWriter &w,const std::vector<double> &cornerNormals){
+    std::vector<double> direct;std::vector<int32_t> indices;
+    std::map<std::pair<double,std::pair<double,double> >,int32_t> unique;
+    for(size_t i=0;i+2<cornerNormals.size();i+=3){
+        double x=cornerNormals[i],y=cornerNormals[i+1],z=cornerNormals[i+2];
+        std::pair<double,std::pair<double,double> > key=std::make_pair(x,std::make_pair(y,z));
+        auto found=unique.find(key);int32_t index;
+        if(found==unique.end()){
+            index=(int32_t)unique.size();unique[key]=index;
+            direct.push_back(x);direct.push_back(y);direct.push_back(z);
+        }else index=found->second;
+        indices.push_back(index);
+    }
+    w.Begin("LayerElementNormal");w.PropI32(0);
+    w.Begin("Version");w.PropI32(101);w.End();
+    w.Begin("Name");w.PropStr("");w.End();
+    w.Begin("MappingInformationType");w.PropStr("ByPolygonVertex");w.End();
+    w.Begin("ReferenceInformationType");w.PropStr("IndexToDirect");w.End();
+    w.Begin("Normals");w.PropF64Array(direct);w.End();
+    w.Begin("NormalsIndex");w.PropI32Array(indices);w.End();
+    w.End(true);
+}
+
+static void WriteGeometry(FbxWriter &w,const MeshData &m,const FBXExportOptions &options){
+    std::string geometryName=m.name+"__MQG_"+std::to_string(m.sourceIndex);
+    const bool hasSG=(m.smoothingMode&2)!=0;
+    const bool hasSmoothingData=m.smoothingMode!=0;
+    const bool locked=options.preset==FBXPreset::LockedAppearance;
+    const bool maxSG=options.preset==FBXPreset::MaxSG;
+    bool writeByEdge=!locked&&!maxSG&&hasSmoothingData;
+    bool writeByPolygon=!locked&&hasSG;
+    if(!options.writeByEdge) writeByEdge=false;
+    if(!options.writeByPolygon) writeByPolygon=false;
+    bool writeNormals=locked||(!writeByEdge&&!writeByPolygon);
+
+    const bool edgeFirst=!maxSG;
+    const int edgeIndex=(writeByEdge && writeByPolygon && !edgeFirst)?1:0;
+    const int polygonIndex=(writeByEdge && writeByPolygon && edgeFirst)?1:0;
+
+    w.Begin("Geometry");w.PropI64(m.geomId);w.PropStr(ObjName(geometryName,"Geometry"));w.PropStr("Mesh");
     w.Begin("Properties70");PColorRGB(w,"Color",0.8,0.8,0.8);PVectorMeta(w,"BBoxMin","Vector3D","Vector","",m.bboxMin[0],m.bboxMin[1],m.bboxMin[2]);PVectorMeta(w,"BBoxMax","Vector3D","Vector","",m.bboxMax[0],m.bboxMax[1],m.bboxMax[2]);w.End(true);
     w.Begin("GeometryVersion");w.PropI32(124);w.End();w.Begin("Vertices");w.PropF64Array(m.vertices);w.End();
     w.Begin("PolygonVertexIndex");w.PropI32Array(m.polygonIndices);w.End();
     w.Begin("Edges");w.PropI32Array(m.edges);w.End();
-    // Custom split normals are always written: plain MQ normals when no
-    // smoothing data exists, unified-rule normals otherwise.
-    w.Begin("LayerElementNormal");w.PropI32(0);w.Begin("Version");w.PropI32(101);w.End();w.Begin("Name");w.PropStr("");w.End();w.Begin("MappingInformationType");w.PropStr("ByPolygonVertex");w.End();w.Begin("ReferenceInformationType");w.PropStr("Direct");w.End();w.Begin("Normals");w.PropF64Array(m.normals);w.End();w.End(true);
-    if(m.smoothingMode&2){
-        // Smoothing-group data present: write ByPolygon 32-bit group bitmasks,
-        // which 3ds Max imports directly as smoothing groups.
-        w.Begin("LayerElementSmoothing");w.PropI32(0);w.Begin("Version");w.PropI32(101);w.End();w.Begin("Name");w.PropStr("");w.End();w.Begin("MappingInformationType");w.PropStr("ByPolygon");w.End();w.Begin("ReferenceInformationType");w.PropStr("Direct");w.End();w.Begin("Smoothing");w.PropI32Array(m.faceMasks);w.End();w.End(true);
-    }else if(m.smoothingMode==1){
-        // Crease-only meshes: ByEdge 0/1 hard-edge flags (Blender sharp edges).
-        w.Begin("LayerElementSmoothing");w.PropI32(0);w.Begin("Version");w.PropI32(101);w.End();w.Begin("Name");w.PropStr("");w.End();w.Begin("MappingInformationType");w.PropStr("ByEdge");w.End();w.Begin("ReferenceInformationType");w.PropStr("Direct");w.End();w.Begin("Smoothing");w.PropI32Array(m.smoothing);w.End();w.End(true);
-    }
+    if(writeNormals) WriteNormalLayer(w,m.normals);
+    auto writeSmoothing=[&](bool byEdge,int index){
+        w.Begin("LayerElementSmoothing");w.PropI32(index);w.Begin("Version");w.PropI32(101);w.End();w.Begin("Name");w.PropStr(byEdge?"MQSharpEdges":"MaxSmoothingGroups");w.End();w.Begin("MappingInformationType");w.PropStr(byEdge?"ByEdge":"ByPolygon");w.End();w.Begin("ReferenceInformationType");w.PropStr("Direct");w.End();w.Begin("Smoothing");w.PropI32Array(byEdge?m.smoothing:m.faceMasks);w.End();w.End(true);
+    };
+    if(edgeFirst){ if(writeByEdge)writeSmoothing(true,edgeIndex); if(writeByPolygon)writeSmoothing(false,polygonIndex); }
+    else { if(writeByPolygon)writeSmoothing(false,polygonIndex); if(writeByEdge)writeSmoothing(true,edgeIndex); }
     for(size_t i=0;i<m.uvSets.size();i++){
         const UVSetData &u=m.uvSets[i];w.Begin("LayerElementUV");w.PropI32((int)i);w.Begin("Version");w.PropI32(101);w.End();w.Begin("Name");w.PropStr(u.name);w.End();w.Begin("MappingInformationType");w.PropStr("ByPolygonVertex");w.End();w.Begin("ReferenceInformationType");w.PropStr("IndexToDirect");w.End();w.Begin("UV");w.PropF64Array(u.uv);w.End();w.Begin("UVIndex");w.PropI32Array(u.indices);w.End();w.End(true);
     }
     w.Begin("LayerElementMaterial");w.PropI32(0);w.Begin("Version");w.PropI32(101);w.End();w.Begin("Name");w.PropStr("");w.End();w.Begin("MappingInformationType");w.PropStr("ByPolygon");w.End();w.Begin("ReferenceInformationType");w.PropStr("IndexToDirect");w.End();w.Begin("Materials");w.PropI32Array(m.faceMaterials);w.End();w.End(true);
+
     w.Begin("Layer");w.PropI32(0);w.Begin("Version");w.PropI32(100);w.End();
-    w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementNormal");w.End();w.Begin("TypedIndex");w.PropI32(0);w.End();w.End(true);
-    if(m.smoothingMode!=0){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementSmoothing");w.End();w.Begin("TypedIndex");w.PropI32(0);w.End();w.End(true);}
+    if(writeNormals){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementNormal");w.End();w.Begin("TypedIndex");w.PropI32(0);w.End();w.End(true);}
+    // Layer 0 references exactly the first smoothing element; the second is
+    // referenced by Layer 1 below. Do not duplicate both references in Layer 0.
+    if(edgeFirst){
+        if(writeByEdge){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementSmoothing");w.End();w.Begin("TypedIndex");w.PropI32(edgeIndex);w.End();w.End(true);}
+        else if(writeByPolygon){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementSmoothing");w.End();w.Begin("TypedIndex");w.PropI32(polygonIndex);w.End();w.End(true);}
+    }else{
+        if(writeByPolygon){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementSmoothing");w.End();w.Begin("TypedIndex");w.PropI32(polygonIndex);w.End();w.End(true);}
+        else if(writeByEdge){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementSmoothing");w.End();w.Begin("TypedIndex");w.PropI32(edgeIndex);w.End();w.End(true);}
+    }
     for(size_t i=0;i<m.uvSets.size();i++){w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementUV");w.End();w.Begin("TypedIndex");w.PropI32((int)i);w.End();w.End(true);}
     w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementMaterial");w.End();w.Begin("TypedIndex");w.PropI32(0);w.End();w.End(true);
-    w.End(true);w.End(true);
+    w.End(true);
+    if(writeByEdge && writeByPolygon){
+        w.Begin("Layer");w.PropI32(1);w.Begin("Version");w.PropI32(100);w.End();
+        w.Begin("LayerElement");w.Begin("Type");w.PropStr("LayerElementSmoothing");w.End();w.Begin("TypedIndex");w.PropI32(edgeFirst?polygonIndex:edgeIndex);w.End();w.End(true);
+        w.End(true);
+    }
+    w.End(true);
 }
 
 static void WriteMaterial(FbxWriter &w,const MaterialData &md){
@@ -624,18 +640,32 @@ static void WriteMaterial(FbxWriter &w,const MaterialData &md){
     w.End(true);
 }
 
+static const char *ExportFileTypeName(int index){
+    static std::string names[3];
+    static const wchar_t *labels[3]={L"FBX 通用 / Blender 可编辑",L"FBX Max 平滑组",L"FBX 锁定外观"};
+    if(index<0||index>=3)return NULL;
+    if(names[index].empty()){
+        int length=WideCharToMultiByte(CP_ACP,0,labels[index],-1,NULL,0,NULL,NULL);
+        if(length<=1)return "FBX";
+        names[index].resize((size_t)length);
+        WideCharToMultiByte(CP_ACP,0,labels[index],-1,&names[index][0],length,NULL,NULL);
+        names[index].resize((size_t)length-1);
+    }
+    return names[index].c_str();
+}
+
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.4 (custom normals + Max smoothing groups)";}
-    virtual const char *EnumFileType(int i){return i==0?"FBX (binary, native)":NULL;}
-    virtual const char *EnumFileExt(int i){return i==0?"fbx":NULL;}
-    virtual BOOL ExportFile(int,const wchar_t *filename,MQDocument doc){return WriteFBX(filename,doc)?TRUE:FALSE;}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.7 (Universal / MaxSG / Locked Appearance)";}
+    virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
+    virtual const char *EnumFileExt(int i){return i>=0&&i<3?"fbx":NULL;}
+    virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options=MakeFBXOptions(index);return WriteFBX(filename,doc,options)?TRUE:FALSE;}
 private:
-    bool WriteFBX(const wchar_t *path,MQDocument doc);
+    bool WriteFBX(const wchar_t *path,MQDocument doc,const FBXExportOptions &options);
 };
 
-bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc){
+bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FBXExportOptions &options){
     FbxExportLog log(path);
     if(!doc){log.Line(L"ERROR: null MQDocument");return false;}
     std::vector<MeshData> objects;std::set<int> usedMaterials;bool needFallback=false;
@@ -700,10 +730,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc){
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.4");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.7");w.End();w.End(true);
     unsigned char fid[16]={0};FILETIME ft;GetSystemTimeAsFileTime(&ft);memcpy(fid,&ft,8);DWORD pid=GetCurrentProcessId(),tick=GetTickCount();memcpy(fid+8,&pid,4);memcpy(fid+12,&tick,4);std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];sprintf(ct,"%04u-%02u-%02u %02u:%02u:%02u:%03u",(unsigned)now.wYear,(unsigned)now.wMonth,(unsigned)now.wDay,(unsigned)now.wHour,(unsigned)now.wMinute,(unsigned)now.wSecond,(unsigned)now.wMilliseconds);
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.4");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.7");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -723,7 +753,7 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc){
     if(!videos.empty()){w.Begin("ObjectType");w.PropStr("Video");w.Begin("Count");w.PropI32((int)videos.size());w.End();WriteVideoTemplate(w);w.End(true);}
     w.End(true);
     w.Begin("Objects");
-    for(size_t i=0;i<objects.size();i++)if(objects[i].hasMesh)WriteGeometry(w,objects[i]);
+    for(size_t i=0;i<objects.size();i++)if(objects[i].hasMesh)WriteGeometry(w,objects[i],options);
     for(size_t i=0;i<objects.size();i++)if(!objects[i].hasMesh){w.Begin("NodeAttribute");w.PropI64(objects[i].attributeId);w.PropStr(ObjName(objects[i].name,"NodeAttribute"));w.PropStr("Null");w.Begin("TypeFlags");w.PropStr("Null");w.End();w.Begin("Properties70");w.End(true);w.End(true);}
     for(size_t i=0;i<objects.size();i++){
         const MeshData &m=objects[i];w.Begin("Model");w.PropI64(m.modelId);w.PropStr(ObjName(m.name,"Model"));w.PropStr(m.hasMesh?"Mesh":"Null");w.Begin("Version");w.PropI32(232);w.End();WriteModelProperties(w,m);w.Begin("MultiLayer");w.PropI32(0);w.End();w.Begin("MultiTake");w.PropI32(0);w.End();w.Begin("Shading");w.PropBool(true);w.End();w.Begin("Culling");w.PropStr("CullingOff");w.End();w.End(true);
@@ -761,17 +791,19 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc){
     size_t polygonTotal=0,cornerTotal=0,uvSetTotal=0,explicitMeshes=0,sgMeshes=0,smoothEdges=0,sharpEdges=0;
     for(size_t i=0;i<objects.size();i++){
         polygonTotal+=objects[i].faceMaterials.size();cornerTotal+=objects[i].polygonIndices.size();uvSetTotal+=objects[i].uvSets.size();
-        if(objects[i].smoothingMode&1)explicitMeshes++;else if(objects[i].smoothingMode&2)sgMeshes++;
+        if(objects[i].smoothingMode&1)explicitMeshes++;
+        if(objects[i].smoothingMode&2)sgMeshes++;
         for(size_t j=0;j<objects[i].smoothing.size();j++){if(objects[i].smoothing[j])smoothEdges++;else sharpEdges++;}
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.2: SUCCESS");
+    log.Line(L"ExportFBXNative v2.7: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
-    log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu (unified: crease marks force sharp, SG masks as base layer)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges);
+    log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges);
+    log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; fixed_normals=%d",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeCustomNormals?1:0);
     log.Line(L"Textures: texture_nodes=%llu video_nodes=%llu (external files referenced, not embedded)",(unsigned long long)textureCount,(unsigned long long)videos.size());
-    log.Line(L"Coordinate system: Y-up; UnitScaleFactor=100 (meters); local mesh coordinates and normals written directly; local transforms and visible parent hierarchy preserved.");
+    log.Line(L"Coordinate system: Y-up; UnitScaleFactor=100 cm per unit (Metasequoia unit = meter); world vertices use GetGlobalInverseMatrix and normals use transpose(global); preset controls smoothing and fixed normals.");
     log.Line(L"Note: lights/cameras as native FBX attributes, bones/skin, and animation are not exported in this version.");
     return true;
 }

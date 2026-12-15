@@ -1,37 +1,61 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.6
-====================================================
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.3
+==================================================
 
-基于 ufbx（MIT，https://github.com/ufbx/ufbx）的 FBX 导入器，
-二进制 / ASCII FBX 通吃，补上水杉缺失的现代 FBX 导入工作流。
+基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
 
 【安装】
 将 ImportFBX.dll 复制到：
   %APPDATA%\tetraface\Metasequoia4_x64\Plugins\Import\
-目录不存在时自行新建。重启水杉后「文件 → 导入」列表出现 FBX。
+私有 UV 的保存恢复还需 SmoothingGroupIO.dll 到 Plugins\Station\。
+安装或替换 DLL 前请关闭水杉。
 
 【功能】
-- 二进制 / ASCII FBX 均可导入（ufbx 解析与求值）
-- 网格导入：按面材质拆分对象
-- 多 UV 通道导入，贴图自动绑定到对应 UV 通道并建立材质
-- 折痕边 → 水杉折痕标记，可直接衔接 SmoothingGroup / ExportFBXNative 工作流
-- 平滑组（v1.6）：ByPolygon 平滑组（3ds Max 式）按"软边岛屿"重建为
-  SmoothingGroup 插件的组数据——共软边的面成岛、岛屿按邻接关系贪心分配
-  组号（互不共边的岛复用同一组号），未分组面保持 0（Max 的 faceted 语义）；
-  组编号可能与原文件不同，但软硬边关系完全一致。无平滑组的文件维持
-  原有的折痕导入路径不变
-- v1.5：顶点按 FBX 世界矩阵烘焙写入，所有对象 TRS 置单位，
-  面板层级仅作组织展示。规避水杉视口对层级对象 TRS 求值与 FBX 语义
-  不兼容导致的「子级零件全部糊到原点」问题（空父节点 + 仅平移子节点场景）。
-  代价：对象枢轴位于世界原点，需要按枢轴变换时请先自行冻结或回原软件处理。
+- 对象名、空节点和父子 depth 层级；
+- 节点保留局部 TRS、枢轴和父子关系，作为水杉的局部轴编辑信息；
+- 普通节点使用 node_to_parent，根级节点使用 node_to_world；
+- 当前网格原始顶点直接保存 geometry_to_world 的最终世界位置，不再乘 MQ GlobalMatrix；
+- geometry_to_world 只烘焙当前网格，不影响子节点；
+- ufbx 几何变换、旋转枢轴和特殊缩放继承使用辅助节点策略处理；
+- 全部 UV 集、主 UV 名、免费版私有 UV 保留层；
+- diffuse/alpha/bump 贴图路径及 UV 绑定；
+- 原始 ByPolygon mask 由独立 RawSmoothingReader 在 ufbx 布尔化前读取；
+- ByEdge 与原始 mask 独立恢复；
+- 有原始 mask 时不因作者法线差异生成额外硬边；
+- 作者法线通过 geometry_to_world 的逆转置矩阵恢复；
+- 只有缺少原始 mask 和 ByEdge 时才从法线推断边；
+- 布尔 face smoothing 仅作近似岛屿回退，超 32 组有警告。
 
-【环境】
-- Metasequoia 4（建议 4.8+，实测 4.9.1）
-- Windows 64 位
+【局部轴与网格变换】
+水杉的局部 TRS / GetGlobalMatrix() 描述局部坐标轴、轴心及其父子关系，
+不是 Blender / 3ds Max 那种渲染时自动作用于网格的场景节点矩阵。
+水杉默认直接绘制原始顶点；局部命令的“形状変形”决定操作局部轴时是否同时修改顶点。
+因此本版本把网格最终世界位置写入顶点，同时单独保留局部轴信息。
+不要再次用 GetGlobalMatrix() 乘已经世界化的顶点，否则会产生重复变换。
+
+仅调用 SetTranslation() 等接口不等同于执行水杉局部命令，也不保证子网格自动跟随。
+局部命令、“子に適用”及后续编辑的数据传播需另行验证。
+
+【数据边界】
+当前保证自有 FBX 7.0–7.4 未压缩 int32 ByPolygon Direct 数组。
+压缩、ASCII、IndexToDirect 尚未宣称完整支持；不将 ufbx 归一化后的 BLOB 当原始 mask。
+默认不启用 retained DOM，避免整个 FBX DOM 的额外内存占用。
+
+【范围】
+不包含骨骼、蒙皮、Morph、动画、相机、灯光或完整 PBR 导入。
+Mirror/Lathe/Patch 等后续编辑的数据传播另行验证。
+
+【v1.9.3 变换验证】
+UCtank.fbx：116 节点，116 局部矩阵，149426 次原始世界顶点检查，
+214 次网格包围盒中心检查，297041 个法线检查；744660 项断言 failures=0。
+UCtank_remodel.fbx：125 节点，125 局部矩阵，167906 次原始世界顶点检查，
+232 个网格包围盒中心检查，341782 个法线检查；852712 项断言 failures=0。
+水杉原生 DLL 导入 UCtank：116 节点、74713 个原始世界顶点、107 个网格中心 failures=0。
+六个主要轮子的中心均与 FBX 世界坐标一致；1600×900 实机视口确认前中后三对轮子位于车底两侧，
+未再集中到原点。轮子轴心和缩放 0.001 的局部轴信息同时保留。
 
 【源码】
-ImportFBX.cpp + ufbx.c / ufbx.h（已随附，MIT 许可）+ build.bat。
-需要官方 SDK（mqsdk491a）：设置环境变量 MQSDK 指向 SDK 目录，
-或修改 build.bat 中的默认路径后运行，DLL 输出到当前目录。
+ImportFBX.cpp + ufbx.c / ufbx.h + build.bat。
+tests\build_and_run.bat 可运行局部轴矩阵、原始世界顶点、网格中心、法线及局部轴链回归。
+按本机修改 SDK 与编译器路径后运行。
 
-Copyright: 本插件为独立开发；Metasequoia 及其 SDK 版权归 tetraface Inc. 所有；
-ufbx 版权归 bqqbarbhg 所有（MIT）。
+Metasequoia 及其 SDK 版权归 tetraface Inc. 所有；ufbx 版权归 bqqbarbhg 所有（MIT）。
