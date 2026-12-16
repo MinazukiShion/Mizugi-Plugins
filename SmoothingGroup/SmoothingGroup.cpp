@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.18
+//   SmoothingGroup for Metasequoia  v3.19
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -160,6 +160,7 @@ public:
 	std::map<UINT, AuthorSnapshot> m_AuthorSnapshots;
 	void EnsureAuthorSnapshots(MQDocument doc);
 	void RotateAuthorNormalsOnModify(MQDocument doc);
+	void RecoverAuthorMarkers(MQDocument doc);
 
 #ifdef SG_AUTOTEST
 	// Build-time test hook (never compiled into the release DLL): drives the
@@ -717,7 +718,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.18";
+	return "Smoothing Group v3.19";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -902,6 +903,20 @@ static bool ObjectHasAuthorMarker(MQObject obj, int auid)
 	if (obj == NULL || auid <= 0) return false;
 	char enabled = 0;
 	return obj->GetUserData(auid, &enabled) && enabled;
+}
+static bool ObjectHasFixedNormals(MQObject obj)
+{
+	if (obj == NULL) return false;
+	int nf = obj->GetFaceCount();
+	for (int fi = 0; fi < nf; ++fi){
+		int nv = obj->GetFacePointCount(fi);
+		for (int ci = 0; ci < nv; ++ci){
+			BYTE flag = 0; MQPoint np(0,0,0);
+			obj->GetFaceVertexNormal(fi, ci, flag, np);
+			if (flag == MQOBJECT_NORMAL_FIX) return true;
+		}
+	}
+	return false;
 }
 static void BuildAutoObjectFilter(MQDocument doc, std::vector<char> &filter, int &eligible, int &authored, int &nomask)
 {
@@ -1128,6 +1143,8 @@ void SmoothingGroupPlugin::OnObjectModified(MQDocument doc)
 void SmoothingGroupPlugin::OnUpdateObjectList(MQDocument doc)
 {
 	if (doc == NULL || m_InternalEdit) return;
+	RecoverAuthorMarkers(doc);
+	EnsureAuthorSnapshots(doc);
 	std::vector<UINT> current;
 	current.reserve((size_t)doc->GetObjectCount());
 	for (int oi = 0; oi < doc->GetObjectCount(); oi++){
@@ -2310,6 +2327,71 @@ static bool FixedNormalsMatchPreview(MQDocument doc, int mode, float angleDeg, i
 	return bad * 100 <= total;   // <=1% corners beyond 2 degrees
 }
 
+
+// Per-object version of the FIX-vs-preview check, used to recover the
+// author_normals marker when MQ drops object userdata created during
+// InsertDocument (import into an existing document). N-only FIX objects are
+// clearly authored; mask objects whose saved FIX do not match the SG preview
+// are treated as authored too, so auto-adopt/preview will not overwrite them.
+static bool ObjectFixedMatchesPreview(MQObject obj, int uid, int edgeUid, int mode, float angleDeg, int weightMode)
+{
+	if (obj == NULL || mode <= SG_NORMAL_BUILTIN) return true;
+	if (uid <= 0) return true;
+	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
+	const float cos2 = cosf(2.0f * 3.14159265f / 180.0f);
+	ObjInfo info;
+	AnalyzeObject(obj, uid, info, edgeUid);
+	std::vector<MQPoint> corners = ComputeCornerNormals(info, mode, cosT, weightMode);
+	size_t idx = 0; long long total = 0, bad = 0;
+	int nf = (int)info.fverts.size();
+	for (int fi = 0; fi < nf; ++fi){
+		int nv = (int)info.fverts[fi].size();
+		for (int ci = 0; ci < nv; ++ci){
+			if (idx < corners.size()){
+				BYTE flag = 0; MQPoint stored(0,0,0);
+				obj->GetFaceVertexNormal(fi, ci, flag, stored);
+				if (flag == MQOBJECT_NORMAL_FIX){
+					++total;
+					const MQPoint &c = corners[idx];
+					if (c.x*stored.x + c.y*stored.y + c.z*stored.z < cos2) ++bad;
+				}
+			}
+			++idx;
+		}
+	}
+	if (total == 0) return true;
+	return bad * 100 <= total;
+}
+
+void SmoothingGroupPlugin::RecoverAuthorMarkers(MQDocument doc)
+{
+	if (doc == NULL || m_InternalEdit) return;
+	int fuid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
+	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
+	int auid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+	int recovered = 0;
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL || obj->GetFaceCount() <= 0) continue;
+		if (ObjectHasAuthorMarker(obj, auid)) continue;
+		if (!ObjectHasFixedNormals(obj)) continue;
+		bool hasMask = ObjectHasSGMaskData(obj, fuid);
+		bool authored = false;
+		if (!hasMask) authored = true; // N-only FIX normals are authored/custom
+		else authored = !ObjectFixedMatchesPreview(obj, fuid, edgeUid, SG_NORMAL_SG, m_Angle, m_WeightMode);
+		if (!authored) continue;
+		if (auid <= 0){
+			auid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME, 1);
+			if (auid <= 0) break;
+		}
+		obj->AllocUserData(auid);
+		char enabled = 1;
+		obj->SetUserData(auid, &enabled);
+		++recovered;
+	}
+	if (recovered > 0) SGLog("author markers recovered: %d", recovered);
+}
+
 #ifdef SG_AUTOTEST
 void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
 {
@@ -2422,6 +2504,10 @@ void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int 
 	//    silently changing the saved appearance on open is worse than asking
 	//    the user to press "平滑组".
 	// Pressing "native normals" switches to auto normals; it is not re-adopted.
+	// Marker recovery only until the first auto-adopt decision (or after a
+	// content change in OnUpdateObjectList); avoids recomputing previews on
+	// every draw once markers are established.
+	if (!m_AutoAdoptChecked) RecoverAuthorMarkers(doc);
 	EnsureAuthorSnapshots(doc);
 	if (m_PreviewMode == -1 && !m_AutoAdoptChecked && doc != NULL && doc->GetObjectCount() > 0){
 		m_AutoAdoptChecked = true;

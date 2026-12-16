@@ -215,7 +215,7 @@
 2. 统一 G/S/N 语义层 + 来源持久化（SGIO/MQX）；预览/显示与作者分离；修 `author_normals` 清空重导读不到。
 3. 选项/预设实现：单 FBX + 对话框 + 预设/自定义/静默；`ImportFBX` options 结构；`ExportFBXNative` 扩展 options。
 4. 语义回归：轮子/UCtank host 加 mask/ByEdge/edge_state 断言；`check_import_log.py` 接入。
-5. ~~flat 面编码~~（v2.15 自动 Face 0/1：仅 0/1 mask 且无显式边的对象只写 ByPolygon 0/1；5Cockpit2 13/78 命中；**Blender 逐对象复核：13/13 flat/smooth 与 mask 一致、sharp=0**）；~~按对象 auto-adopt~~（SG v3.17：5Cockpit2 eligible=69 authored=19 nomask=9，只接管 mask 且无作者标记对象）；**权重模式**（SG v3.17 Weight: Uniform/Angle/Area，默认 Uniform；Angle/Area 功能验证**未通过**：探针导出 uniform/area 逐角 0° 差异，疑似预览时序或导出取法，待查）；**N_derived/custom 旋转策略已实现（SG v3.18）**：派生法线随编辑/旋转重算；作者法线不被预览覆盖，几何刚体旋转时按顶点样本拟合 R 旋转 FIX（残差 2.8e-14；导出 vs 期望旋转最大差 0.017°）；非刚体编辑不旋转只刷新快照。**待查**：host `InsertDocument` 后 `author_normals` UID 不可见（直接打开正常），可能影响“文件→导入到现有文档”。
+5. ~~flat 面编码~~（v2.15 自动 Face 0/1：仅 0/1 mask 且无显式边的对象只写 ByPolygon 0/1；5Cockpit2 13/78 命中；**Blender 逐对象复核：13/13 flat/smooth 与 mask 一致、sharp=0**）；~~按对象 auto-adopt~~（SG v3.17：5Cockpit2 eligible=69 authored=19 nomask=9，只接管 mask 且无作者标记对象）；**权重模式**（SG v3.17 Weight: Uniform/Angle/Area，默认 Uniform；Angle/Area 功能验证**未通过**：探针导出 uniform/area 逐角 0° 差异，疑似预览时序或导出取法，待查）；**N_derived/custom 旋转策略已实现（SG v3.18）**：派生法线随编辑/旋转重算；作者法线不被预览覆盖，几何刚体旋转时按顶点样本拟合 R 旋转 FIX（残差 2.8e-14；导出 vs 期望旋转最大差 0.017°）；非刚体编辑不旋转只刷新快照。**已修（SG v3.19）**：`InsertDocument` 后 `author_normals` 等 object userdata UID 被 MQ 合并丢弃；SG 在 auto-adopt 前/OnUpdateObjectList 按对象恢复作者标记（N-only FIX 或 FIX 与预览不匹配）——M3 `recovered:3`、5Cockpit2 `recovered:19`。`sgmask_fallback`/`uvmeta`/`primaryuv` 在 InsertDocument 下仍会丢，待查。
 6. raw 读取器：FBX 7.5 头；mapping/Direct 校验；多层选择；>32 溢出策略。
 
 ---

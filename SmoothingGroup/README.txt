@@ -1,6 +1,15 @@
 SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.16
 =====================================================
 
+【v3.19 变更（2026-12-16）— 修复 InsertDocument 后 author_normals 丢失】
+- 现象（host 复现）：`InsertDocument`（文件→导入到现有文档/合并导入）后，ImportFBX 在导入过程中创建/写入的 object userdata UID 被 MQ 合并丢弃：`author_normals`、`sgmask_fallback`、`uvmeta`、`primaryuv` 都变为 0；`author_normals` 直接打开正常。这会导致混合文档的 auto-adopt 误接管作者法线、旋转判定失效。
+- 修复（SG 侧自愈）：在 auto-adopt 前 / `OnUpdateObjectList` 里按对象恢复作者标记：
+  - N-only 且有 FIX 法线 → 作者法线；
+  - 有 mask 且有 FIX、但 FIX 与 SG 预览不匹配（>1% 角>2°）→ 作者法线；
+  - 恢复写回 `author_normals` 标记，后续 auto-adopt/旋转/关闭重开都按作者法线处理。
+- 实测：M3 `InsertDocument` → `author_normals uid=262145 marked=3`、`author markers recovered: 3`；5Cockpit2 → `marked=19`、`recovered: 19`。
+- 说明：`sgmask_fallback`/`uvmeta`/`primaryuv` 在 InsertDocument 下仍会丢（MQ 合并行为，非 SG 范围）；`sgmask` face 数据与 `edge_state` 正常。
+
 【v3.18 变更（2026-12-16）— N_derived/custom 旋转策略】
 - **N_derived**（SG 预览/自动接管法线）：仍随几何编辑/旋转重算（OnObjectModified → FlushPreview → CreasePreview）。
 - **N_custom**（作者法线，有 author_normals 标记）：不被预览覆盖；几何被刚体旋转时，按顶点样本拟合旋转矩阵并旋转其 FIX 法线，保持自定义外观贴随几何。
