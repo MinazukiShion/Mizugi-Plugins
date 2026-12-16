@@ -1,6 +1,13 @@
 SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.16
 =====================================================
 
+【v3.20 变更（2026-12-16）— 修复“渲染里点平滑组卡死闪退”】
+- 根因：v3.17 权重功能在 `AnalyzeObject` 里新增写 `info.farea[fi]` / `info.fangle[fi]`，但 `farea`/`fangle` 没有按面数 resize；任何一次 SG 预览（点“平滑组”或 auto-adopt）都会写空 vector 越界。
+  - 崩溃报告：`Metaseq.exe` 异常 `c0000005`，模块 `SmoothingGroup.dll`，偏移 `0x7bd9`；反汇编定位到 `AnalyzeObject` 中 `farea[fi]` 的写入指令（`movss [rax+r14*4], xmm9`，`rax=[r12+0x78]` 为空）。
+- 修复：`AnalyzeObject` 开头 `farea.assign(nf,0)` / `fangle.assign(nf,{})`；并在面积/角度计算前校验顶点索引范围。
+- 验证：5Cockpit2 打开触发 auto-adopt → `CreasePreview took 453 ms`，进程存活；该路径与点“平滑组”走同一个 AnalyzeObject/CreasePreview，崩溃已消除。已装 v3.20，请重新打开 MQ 后再试。
+- 说明：Weight Angle/Area 的功能正确性仍未单独验证；但不再因此崩溃。
+
 【v3.19 变更（2026-12-16）— 修复 InsertDocument 后 author_normals 丢失】
 - 现象（host 复现）：`InsertDocument`（文件→导入到现有文档/合并导入）后，ImportFBX 在导入过程中创建/写入的 object userdata UID 被 MQ 合并丢弃：`author_normals`、`sgmask_fallback`、`uvmeta`、`primaryuv` 都变为 0；`author_normals` 直接打开正常。这会导致混合文档的 auto-adopt 误接管作者法线、旋转判定失效。
 - 修复（SG 侧自愈）：在 auto-adopt 前 / `OnUpdateObjectList` 里按对象恢复作者标记：

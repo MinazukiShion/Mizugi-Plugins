@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.19
+//   SmoothingGroup for Metasequoia  v3.20
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -289,6 +289,8 @@ static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info, int edgeUid = -1
 	info.fverts.resize(nf);
 	info.fnorm.assign(nf, std::vector<float>(3, 0.f));
 	info.fmask.assign(nf, 0u);
+	info.farea.assign((size_t)nf, 0.0f);
+	info.fangle.assign((size_t)nf, std::vector<float>());
 	for (int fi = 0; fi < nf; fi++){
 		int nv = obj->GetFacePointCount(fi);
 		if (nv < 3){ info.fverts[fi].clear(); continue; }
@@ -297,6 +299,11 @@ static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info, int edgeUid = -1
 		FaceNormal(obj, fi, info.fverts[fi], info.fnorm[fi].data());
 		// Area and corner-angle weights (for optional angle/area normal averaging).
 		{
+			int vc = obj->GetVertexCount();
+			bool valid = true;
+			for (int v : info.fverts[fi]) if (v < 0 || v >= vc){ valid = false; break; }
+			if (!valid){ info.farea[fi] = 0.0f; info.fangle[fi].assign((size_t)nv, 1.0f); }
+			else {
 			float area = 0.0f;
 			for (int k = 1; k + 1 < nv; k++){
 				MQPoint p0 = obj->GetVertex(info.fverts[fi][0]);
@@ -321,6 +328,7 @@ static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info, int edgeUid = -1
 				float a = acosf(c);
 				if (a < 1e-4f) a = 1e-4f;
 				info.fangle[fi][i] = a;
+			}
 			}
 		}
 		if (uid > 0 && obj->GetFaceUserData(uid, fi, &info.fmask[fi])) info.hasSGData = true;
@@ -718,7 +726,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.19";
+	return "Smoothing Group v3.20";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
