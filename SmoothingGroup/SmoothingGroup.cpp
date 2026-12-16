@@ -684,6 +684,11 @@ SmoothingGroupPlugin::SmoothingGroupPlugin()
 	m_UserDataID = -1;
 	m_Angle = 45.0f;
 	m_WeightMode = 0;
+	// Automation/hand-test override: SG_WEIGHT_MODE=uniform|angle|area.
+	if (const char *wm = std::getenv("SG_WEIGHT_MODE")){
+		if (std::strcmp(wm, "angle") == 0) m_WeightMode = 1;
+		else if (std::strcmp(wm, "area") == 0) m_WeightMode = 2;
+	}
 	m_Window = NULL;
 	m_HoverObject = m_HoverFace = -1;
 	m_DragObject = m_DragFace = -1;
