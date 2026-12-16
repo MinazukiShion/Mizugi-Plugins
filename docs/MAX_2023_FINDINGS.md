@@ -44,8 +44,19 @@ Max FBX 导入日志：`C:\Users\LENOVO\Documents\3dsmax\FBX\3dsMax2023_X64\Logs
   - 甚至“仅 Vertices + PolygonVertexIndex + 最小 Model”的 core-only 变体也失败。
   - 结论：问题在**文件核心（头部/GlobalSettings/Documents/Definitions/Objects/Connections/Geometry-Model 基础字段）** 或数组/命名等 core 层；不是我们最近加的层/材质/压缩。
   - 旧 v2.7 文件同样失败 → **不是 v2.10 回归，是导出器一直与 Max 不兼容**（与“除了 Blender 导出之外功能都是坏的”一致）。
-- 待做：拿到 Max 的具体错误文本（FBX Generate Log Data / Warning Manager / 用户 GUI 报错）；修复导出器；然后才能验证 MaxSG/全通道预设。
-- 证据/诊断脚手架：`audit/tools/fbxswap*.py`、`audit/max_ref/*`（M1/M2、日志、变体）。
+- 用户 GUI 手动导入也**没有任何错误提示**，只是场景为空；打开 `Generate Log Data` 后 `max2023imp.log` 仍只有文件名。因此只能做二进制对照。
+
+### 3.1 二进制对照结果（2026-12-16，`audit/tools/fbxswap2.py`）
+
+`fbxswap2.py` 可把 FBX 拆成顶层节点并重写（校验：把 Blender 的 `bref_5_3_smoothgroups.fbx` 原样重写后，Max 导入成功、3 个对象）：
+- `Blender 节点 + Blender footer` → **导入成功**（3 对象）。
+- `Blender 节点 + 我们的旧 footer` → **失败** → **footer 布局不兼容**（我们把 6 字节 padding 放在 top-level null 与 f1 之间；Max/Blender 的 f1 紧跟 null，padding 在 f1 之后）。已在导出器 `FbxWriter::Close` 修正（padding 移到 f1 后），但仅此不够。
+- `我们的节点 + Blender footer` → 仍失败；逐项替换 FBXHeaderExtension / GlobalSettings / Documents / Definitions / Takes / FileId 等仍失败。
+- `我们的 Objects + Connections` 放进 Blender 的 header/defs/objects 框架 + Blender footer → Max **崩溃**（`EXCEPTION_ACCESS_VIOLATION` at 0xa43ae96f）。说明我们的**对象/连接图（或 Definitions 与对象组合）**本身不符合 Max 的 FBX SDK；Blender/ufbx 宽容。
+- 结论：导出器 core 有**多处**不兼容：至少 **footer 布局** + **Objects/Connections（可能 Definitions）**；不是单个开关/层/压缩问题；需要按 Blender/Max 的 core 结构重写（header/definitions/objects/connections/footer），再逐步加回层。
+
+- 待做：重写/对照导出器 core（可先做一个“Blender 能导入、Max 也能导入”的最小 core 回归文件，再加层）；修好后才能验证 MaxSG/全通道预设。
+- 证据/诊断脚手架：`audit/tools/fbxswap2.py`、`audit/max_ref/*`（M1/M2、日志、swap 变体）。
 
 ## 4. 待做
 

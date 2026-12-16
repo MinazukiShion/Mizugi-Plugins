@@ -65,13 +65,18 @@ public:
         static const unsigned char f2[16] = {0xf8,0x5a,0x8c,0x6a,0xde,0xf5,0xd9,0x7e,0xec,0xe9,0x0c,0xe3,0x75,0x8f,0x29,0x0b};
         __int64 pos = _ftelli64(m_fp);
         if (pos < 0) ok = false;
-        if (ok) {
-            unsigned pad = (unsigned)((16 - (((uint64_t)pos + 20ull) & 15ull)) & 15ull);
-            static const unsigned char zeros[16] = {0};
-            ok = fwrite(zeros, 1, pad, m_fp) == pad;
-        }
+        unsigned pad = 0;
+        if (ok) pad = (unsigned)((16 - (((uint64_t)pos + 20ull) & 15ull)) & 15ull);
+        // FBX footer layout expected by Max 2023 FBX SDK: top-level null
+        // record, f1(16), pad+4 zero bytes, version(4), 120 zero bytes, f2(16).
+        // Padding must come AFTER f1, not between the null record and f1;
+        // putting it before f1 still lets Blender/ufbx read the file, but Max
+        // silently rejects the whole import (importFile=false, 0 objects).
         ok = ok && fwrite(f1,1,sizeof(f1),m_fp)==sizeof(f1);
-        ok = ok && fwrite(z4,1,sizeof(z4),m_fp)==sizeof(z4);
+        if (ok) {
+            static const unsigned char zeros[32] = {0};
+            ok = fwrite(zeros, 1, pad + 4, m_fp) == pad + 4;
+        }
         ok = ok && fwrite(ver,1,sizeof(ver),m_fp)==sizeof(ver);
         ok = ok && fwrite(z,1,sizeof(z),m_fp)==sizeof(z);
         ok = ok && fwrite(f2,1,sizeof(f2),m_fp)==sizeof(f2);
