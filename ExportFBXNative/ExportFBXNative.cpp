@@ -352,10 +352,12 @@ static FBXExportOptions MakeFBXOptions(int index) {
 }
 
 // ---------------------------------------------------------------------------
-// Export options dialog + persisted choices and named user presets.
-// Automation (our roundtrip host / regression scripts) sets
-// FBX_OPTIONS_SILENT=1 to skip the dialog and use FBX_OPTIONS_TARGET / the
-// explicit file-type index.
+// Export options dialog, modelled on the official Metasequoia FBX/OBJ
+// options dialogs: built-in preset combo + option switches + "Restore to
+// default" + OK/Cancel (the official plugins do not save named presets).
+// Choices persist in fbx_export.ini for next time.
+// Automation: FBX_OPTIONS_SILENT=1 skips the dialog; FBX_OPTIONS_TARGET=0..3
+// selects the target preset (read via Win32; hosts use SetEnvironmentVariableA).
 // ---------------------------------------------------------------------------
 static std::wstring ExportIniPath() {
     wchar_t appdata[MAX_PATH] = {0};
@@ -365,54 +367,16 @@ static std::wstring ExportIniPath() {
     CreateDirectoryW(dir.c_str(), NULL);
     return dir + L"\\fbx_export.ini";
 }
-static int ExportIniGetSec(const wchar_t *sec, const wchar_t *key, int def) {
+static int ExportIniGet(const wchar_t *key, int def) {
     std::wstring p = ExportIniPath();
     if (p.empty()) return def;
-    return (int)GetPrivateProfileIntW(sec, key, def, p.c_str());
+    return (int)GetPrivateProfileIntW(L"export", key, def, p.c_str());
 }
-static void ExportIniSetSec(const wchar_t *sec, const wchar_t *key, int value) {
+static void ExportIniSet(const wchar_t *key, int value) {
     std::wstring p = ExportIniPath();
     if (p.empty()) return;
     std::wstring v = std::to_wstring(value);
-    WritePrivateProfileStringW(sec, key, v.c_str(), p.c_str());
-}
-static std::vector<std::wstring> ListExportPresets() {
-    std::vector<std::wstring> names;
-    std::wstring p = ExportIniPath();
-    if (p.empty()) return names;
-    wchar_t buf[8192] = {0};
-    DWORD n = GetPrivateProfileSectionNamesW(buf, 8191, p.c_str());
-    if (n == 0) return names;
-    for (wchar_t *q = buf; *q; q += wcslen(q) + 1) {
-        if (wcsncmp(q, L"preset:", 7) == 0) names.push_back(std::wstring(q + 7));
-    }
-    std::sort(names.begin(), names.end());
-    return names;
-}
-static std::wstring PresetSection(const std::wstring &name) { return L"preset:" + name; }
-static void LoadExportPreset(const std::wstring &name, FBXExportOptions &out) {
-    std::wstring sec = PresetSection(name);
-    int target = ExportIniGetSec(sec.c_str(), L"target", 0);
-    if (target < 0 || target > 3) target = 0;
-    out = MakeFBXOptions(target);
-    out.writeNormals = ExportIniGetSec(sec.c_str(), L"normals", out.writeNormals ? 1 : 0) != 0;
-    out.writeByEdge = ExportIniGetSec(sec.c_str(), L"byedge", out.writeByEdge ? 1 : 0) != 0;
-    out.writeByPolygon = ExportIniGetSec(sec.c_str(), L"bypoly", out.writeByPolygon ? 1 : 0) != 0;
-    out.edgeFirst = ExportIniGetSec(sec.c_str(), L"edgefirst", out.edgeFirst ? 1 : 0) != 0;
-}
-static void SaveExportPreset(const std::wstring &name, const FBXExportOptions &o) {
-    std::wstring sec = PresetSection(name);
-    ExportIniSetSec(sec.c_str(), L"target", (int)o.preset);
-    ExportIniSetSec(sec.c_str(), L"normals", o.writeNormals ? 1 : 0);
-    ExportIniSetSec(sec.c_str(), L"byedge", o.writeByEdge ? 1 : 0);
-    ExportIniSetSec(sec.c_str(), L"bypoly", o.writeByPolygon ? 1 : 0);
-    ExportIniSetSec(sec.c_str(), L"edgefirst", o.edgeFirst ? 1 : 0);
-}
-static void DeleteExportPreset(const std::wstring &name) {
-    std::wstring p = ExportIniPath();
-    if (p.empty()) return;
-    std::wstring sec = PresetSection(name);
-    WritePrivateProfileStringW(sec.c_str(), NULL, NULL, p.c_str());
+    WritePrivateProfileStringW(L"export", key, v.c_str(), p.c_str());
 }
 
 class FBXExportDialog : public MQDialog {
@@ -422,6 +386,7 @@ public:
     bool loading;
     FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &init);
     BOOL OnTargetChanged(MQWidgetBase *, MQDocument);
+    BOOL OnRestoreDefault(MQWidgetBase *, MQDocument);
 };
 
 FBXExportDialog::FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &init) : MQDialog(parent) {
@@ -449,6 +414,8 @@ FBXExportDialog::FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &i
     edgefirst->SetChecked(init.edgeFirst);
     CreateLabel(root, L"Max SG 开只读第一层：ByPolygon 第一→组；ByEdge 第一→无组。");
     MQFrame *btns = CreateHorizontalFrame(root);
+    MQButton *restore = CreateButton(btns, L"恢复默认");
+    restore->AddClickEvent(this, &FBXExportDialog::OnRestoreDefault);
     MQButton *ok = CreateButton(btns, L"确定");
     ok->SetDefault(true);
     ok->SetModalResult(MQDialog::DIALOG_OK);
@@ -467,12 +434,20 @@ BOOL FBXExportDialog::OnTargetChanged(MQWidgetBase *, MQDocument) {
     edgefirst->SetChecked(o.edgeFirst);
     return TRUE;
 }
+BOOL FBXExportDialog::OnRestoreDefault(MQWidgetBase *, MQDocument) {
+    loading = true;
+    target->SetCurrentIndex(0);
+    FBXExportOptions o = MakeFBXOptions(0);
+    normals->SetChecked(o.writeNormals);
+    byedge->SetChecked(o.writeByEdge);
+    bypoly->SetChecked(o.writeByPolygon);
+    edgefirst->SetChecked(o.edgeFirst);
+    loading = false;
+    return TRUE;
+}
 
 static bool ResolveExportOptions(int index, FBXExportOptions &out) {
     if (index < 0 || index >= 4) index = 0;
-    // Read the process environment via Win32: host plugins may set it with
-    // SetEnvironmentVariableA, which is not guaranteed to be visible to
-    // getenv() across DLL CRTs.
     char silentBuf[8] = {0};
     bool silent = GetEnvironmentVariableA("FBX_OPTIONS_SILENT", silentBuf, sizeof(silentBuf)) > 0 && silentBuf[0] != 0;
     char targetBuf[16] = {0};
@@ -484,13 +459,13 @@ static bool ResolveExportOptions(int index, FBXExportOptions &out) {
         out = MakeFBXOptions(t);
         return true;
     }
-    int savedTarget = ExportIniGetSec(L"export", L"target", index);
+    int savedTarget = ExportIniGet(L"target", index);
     if (savedTarget < 0 || savedTarget > 3) savedTarget = 0;
     out = MakeFBXOptions(savedTarget);
-    out.writeNormals = ExportIniGetSec(L"export", L"normals", out.writeNormals ? 1 : 0) != 0;
-    out.writeByEdge = ExportIniGetSec(L"export", L"byedge", out.writeByEdge ? 1 : 0) != 0;
-    out.writeByPolygon = ExportIniGetSec(L"export", L"bypoly", out.writeByPolygon ? 1 : 0) != 0;
-    out.edgeFirst = ExportIniGetSec(L"export", L"edgefirst", out.edgeFirst ? 1 : 0) != 0;
+    out.writeNormals = ExportIniGet(L"normals", out.writeNormals ? 1 : 0) != 0;
+    out.writeByEdge = ExportIniGet(L"byedge", out.writeByEdge ? 1 : 0) != 0;
+    out.writeByPolygon = ExportIniGet(L"bypoly", out.writeByPolygon ? 1 : 0) != 0;
+    out.edgeFirst = ExportIniGet(L"edgefirst", out.edgeFirst ? 1 : 0) != 0;
     MQWindow mainwin = MQWindow::GetMainWindow();
     FBXExportDialog dlg(mainwin, out);
     if (dlg.Execute() != MQDialog::DIALOG_OK) return false;
@@ -500,11 +475,11 @@ static bool ResolveExportOptions(int index, FBXExportOptions &out) {
     sel.writeByPolygon = dlg.bypoly->GetChecked();
     sel.edgeFirst = dlg.edgefirst->GetChecked();
     out = sel;
-    ExportIniSetSec(L"export", L"target", (int)out.preset);
-    ExportIniSetSec(L"export", L"normals", out.writeNormals ? 1 : 0);
-    ExportIniSetSec(L"export", L"byedge", out.writeByEdge ? 1 : 0);
-    ExportIniSetSec(L"export", L"bypoly", out.writeByPolygon ? 1 : 0);
-    ExportIniSetSec(L"export", L"edgefirst", out.edgeFirst ? 1 : 0);
+    ExportIniSet(L"target", (int)out.preset);
+    ExportIniSet(L"normals", out.writeNormals ? 1 : 0);
+    ExportIniSet(L"byedge", out.writeByEdge ? 1 : 0);
+    ExportIniSet(L"bypoly", out.writeByPolygon ? 1 : 0);
+    ExportIniSet(L"edgefirst", out.edgeFirst ? 1 : 0);
     return true;
 }
 

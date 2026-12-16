@@ -7,7 +7,8 @@ ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.14
 - 文件类型只保留一个 **FBX**；导出对话框用 **目标预设** 下拉选择：通用/全通道（外观优先）、Max 平滑组、锁定外观、Blender 可编辑，再微调 Normals/ByEdge/ByPolygon/ByEdge 第一层。
 - 自动化：`FBX_OPTIONS_SILENT=1` 跳过对话框；旧脚本按下标传 0/1/2/3 时用 `FBX_OPTIONS_TARGET=0..3` 指定目标（宿主/回归已改为设置该环境变量）。
 - 验证：轮子三预设往返 `DONE failures=0`；日志 `Preset: 0/1/2` 正确（ByPolygon-first / maxsg / locked）；Max/Blender 行为同 v2.13。
-- **未完成**：多套命名自定义预设（对话框自动布局被截断，暂未启用）；导入侧选项同 v1.9.8。
+- **对齐官方做法**：参考官方 FBX/OBJ 导入导出——预设是**内置目标下拉**（不是用户命名保存/删除）；选项开关 + **恢复默认** + 确定/取消；官方没有命名预设管理器。因此撤掉了会截断对话框的“保存/删除预设”行，改为内置预设 + 恢复默认。
+- 导入侧同 v1.9.9（同样的官方风格：选项 + 恢复默认）。
 - 注意：`FBX_OPTIONS_SILENT`/`FBX_OPTIONS_TARGET` 现在用 Win32 进程环境读取（`GetEnvironmentVariableA`），宿主用 `SetEnvironmentVariableA` 设置。
 
 【v2.13 变更（2026-12-16）— 导出选项对话框】

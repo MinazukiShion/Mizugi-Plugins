@@ -1,7 +1,12 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.8
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.9
 ==================================================
 
 基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
+
+【v1.9.9 变更（2026-12-16）— 对齐官方 FBX/OBJ 导入选项做法】
+- 对话框改为官方风格：一列选项开关 + **恢复默认** + 确定/取消（官方 FBX/OBJ 导入均为“Options/选项 + Restore to default”，没有命名预设保存/删除）。
+- 四个开关不变：保留作者法线(FIX) / N-only 推断锐边 / ByEdge 显式覆盖 / raw 组失败回退；恢复默认全部置开。
+- INI 预填与 `FBX_OPTIONS_SILENT=1`（后台/缩略图）保留。
 
 【v1.9.8 变更（2026-12-16）— 导入选项对话框】
 - 导入时弹出 **FBX 导入选项**（2×2 开关；可取消）：

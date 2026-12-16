@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.9.8\n//   v1.9.8: raw masks for FBX 7.5+ (25-byte node header; Max 2023 writes\n//   7700 with zlib masks); inferred edges are derived, not explicit overrides.
+//   ImportFBX for Metasequoia  v1.9.9\n//   v1.9.9: raw masks for FBX 7.5+ (25-byte node header; Max 2023 writes\n//   7700 with zlib masks); inferred edges are derived, not explicit overrides.
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
@@ -80,7 +80,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.8 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.9 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -157,29 +157,36 @@ class FBXImportDialog : public MQDialog {
 public:
 	MQCheckBox *author, *infer, *byedge, *fallback;
 	FBXImportDialog(MQWindowBase &parent, const FBXImportOptions &init);
+	BOOL OnRestoreDefault(MQWidgetBase *, MQDocument);
 };
 FBXImportDialog::FBXImportDialog(MQWindowBase &parent, const FBXImportOptions &init) : MQDialog(parent) {
 	SetTitle(L"FBX 导入选项");
 	MQFrame *root = CreateVerticalFrame(this);
-	MQFrame *rowA = CreateHorizontalFrame(root);
-	author = CreateCheckBox(rowA, L"保留作者法线 (FIX)");
+	author = CreateCheckBox(root, L"保留作者法线 (FIX)");
 	author->SetChecked(init.keepAuthorNormals);
-	infer = CreateCheckBox(rowA, L"N-only 推断锐边");
+	infer = CreateCheckBox(root, L"N-only 从法线推断锐边");
 	infer->SetChecked(init.inferEdgesNOnly);
-	MQFrame *rowB = CreateHorizontalFrame(root);
-	byedge = CreateCheckBox(rowB, L"ByEdge 作为显式覆盖");
+	byedge = CreateCheckBox(root, L"ByEdge 作为显式覆盖");
 	byedge->SetChecked(init.useExplicitByEdge);
-	fallback = CreateCheckBox(rowB, L"raw 组失败时回退");
+	fallback = CreateCheckBox(root, L"raw 组读取失败时回退");
 	fallback->SetChecked(init.fallbackGroups);
-	CreateLabel(root, L"提示：关闭作者法线→用 MQ 自动法线；关闭推断→N-only 不生成锐边。");
-	CreateLabel(root, L"关闭 ByEdge 显式→边不锁定；关闭回退→读不到 mask 时不造组。");
 	MQFrame *btns = CreateHorizontalFrame(root);
+	MQButton *restore = CreateButton(btns, L"恢复默认");
+	restore->AddClickEvent(this, &FBXImportDialog::OnRestoreDefault);
 	MQButton *ok = CreateButton(btns, L"确定");
 	ok->SetDefault(true);
 	ok->SetModalResult(MQDialog::DIALOG_OK);
 	MQButton *cancel = CreateButton(btns, L"取消");
 	cancel->SetCancel(true);
 	cancel->SetModalResult(MQDialog::DIALOG_CANCEL);
+}
+BOOL FBXImportDialog::OnRestoreDefault(MQWidgetBase *, MQDocument) {
+	FBXImportOptions o;
+	author->SetChecked(o.keepAuthorNormals);
+	infer->SetChecked(o.inferEdgesNOnly);
+	byedge->SetChecked(o.useExplicitByEdge);
+	fallback->SetChecked(o.fallbackGroups);
+	return TRUE;
 }
 static bool ResolveImportOptions(FBXImportOptions &out, bool silent) {
 	out = FBXImportOptions();
