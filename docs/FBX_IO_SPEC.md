@@ -26,9 +26,15 @@
 | 其他 | 无组时 To/From 需注意；保留层级/轴/单位 | 轴/单位/Apply Transform；忽略 UVSet 名 | 无原生组/边；MQO/MQX 需插件数据；`N()`/`CRS` 语义不同 |
 
 **已确认 / 待验证**
-- 已确认（文档 + 实文件/实跑）：Max 默认 N-only（40 文件）；Blender 各模式与读取规则（官方文档 + Blender 5.3 探测）；Max 组/法线互斥（官方文档）；Max 数组压缩。
-- **待验证（需要 Max 实机 + 样本）**：Max 勾 Smoothing Groups 时 ByPolygon 是否压缩/布局（raw 读取器已支持 zlib，需实测）；Max 导入我们文件时 SG 开/关的实际结果；Max 自定义法线样本（M3）；Max 9/2023 之间差异；`原版` MQ 的 FBX 坏在哪些场景（不依赖）。
-- Max 2023 位置：`D:\Autodesk\autodesk\3ds Max 2023`（`3dsmaxbatch.exe` 可启动）。**当前被许可界面阻塞**（Autodesk ID 登录 / 序列号 / 网络许可；batch 退出 `ADLSDK_STATUS_LICENSE_NOT_CHECKED_OUT`）；需用户登录/激活后做 M1/M2/M3 与实机验证。
+- 已确认（文档 + 实文件/实跑）：
+  - Max 默认 N-only（40 文件）；Max 2023 写 **FBX 7700**（25 字节节点头，zlib 数组；M1 大网格 Smoothing 5400 ints→150 B）。
+  - Max 勾 Smoothing Groups（M1）实测：ByPolygon 位掩码 1×24、2×24、4×24、**3×12（重叠）**、0×12（flat）；Max 导入 SG 开时组完整还原（含重叠）、SG 关时组为 0；N-only（M2）SG 开时 Max 从法线反推组。
+  - Blender 各模式与读取规则（官方文档 + 5.3 探测）；Max 组/法线互斥（官方文档）。
+  - **ImportFBX v1.9.7**：raw mask 支持 7.5+ 节点头 + zlib；Max M1/M1-large raw 命中 1/0、无回退；M2 推断边为 derived（不再 explicit）。
+- **待验证 / 阻塞**：
+  - **Max 2023 目前拒绝导入我们的 FBX 导出**（`importFile` 返回 false、0 对象；Max/Blender 自己的文件可导入；旧 v2.7 与 v2.10 均失败；已排除材质/UV/法线/平滑/边/层/压缩/模板/SceneInfo/core-only 等，根因待定位）。**在此修复前，MaxSG/全通道在 Max 上不成立**；详见 `docs/MAX_2023_FINDINGS.md`。
+  - M3（Max 自定义法线）未生成；Max 导入开关的“我们文件”实测待导出器修复；Max 9/2023 差异；`原版` MQ FBX 坏在哪些场景（不依赖）。
+- Max 2023 位置：`D:\Autodesk\autodesk\3ds Max 2023`；桌面 `Change Graphics Mode - 3ds Max 2023.lnk` = `3dsmax.exe -h`；`3dsmax.exe -U MAXScript <script>` 可自动运行（已用）。
 
 ---
 
@@ -59,7 +65,7 @@
 | Blender Smoothing Groups | ByPolygon 位掩码 + Normals | 原始 G + 作者 N | 大文件压缩；v1.9.6 前 96/107 回退 |
 | 我们 v2.7 旧文件 | 未压缩 mask/ByEdge；按预设 | 同对应预设 | 旧文件兼容 |
 | 我们 v2.10+ 文件 | zlib 压缩数组；全通道等 | 同对应预设 | v1.9.6 起 raw 读取支持 zlib |
-| 其他/7.5/ASCII | — | 尝试 ufbx；raw 读取器不支持 7.5 | 回退时 WARN + 标记 |
+| 其他/7.5+/ASCII | — | 尝试 ufbx；raw 读取器 v1.9.7 起支持 7.5+（Max 2023 = 7700）；ASCII 仍回退 | 回退时 WARN + 标记 |
 
 ### 3.1 导入参数（默认值 / 可选项）
 
@@ -185,11 +191,14 @@
   - v2.10 轮子压缩文件重导：`raw_mask_hits=3/misses=0, sg_islands=0, derived=3, explicit=0`（修前 0/3、2961、explicit=3）；
   - Blender UCtank SG 大文件：`hits=107/misses=0, islands=0`（修前 11/96、58,965）；
   - 轮子三预设往返 0 failures；`check_import_log.py` 作为回归守卫。
+- **Max 2023 实机（Import v1.9.7）**：raw 读取支持 FBX 7.5+/7700；M1/M1-large `hits=1/0, islands=0`、mask 1/2/4/3/0 保留；M2 推断边改 derived；详见 `docs/MAX_2023_FINDINGS.md`。
 - 默认预设确定：**通用/全通道（外观优先）**。
 - 本规格文档。
 
+**当前最大阻塞**：Max 2023 无法导入我们的 FBX（`importFile=false`；旧 v2.7 与 v2.10 都失败；Max/Blender 文件正常）。在修复前，Max 预设/全通道的 Max 侧验收无法通过；P0 变为“修导出器 Max 兼容 + 取得 Max 错误日志”。
+
 待做（顺序）
-1. 激活 Max 2023；生成 M1（勾 SG）、M2（默认）、M3（自定义法线）参考；实测 Max 导入/导出与 SG 开关。
+1. **修导出器 Max 兼容**（P0；见 `docs/MAX_2023_FINDINGS.md`；拿错误文本 → 定位 → 修 → Max 实机导入 0→1）；生成 M3；实测我们的文件在 Max SG 开/关。
 2. 统一 G/S/N 语义层 + 来源持久化（SGIO/MQX）；预览/显示与作者分离；修 `author_normals` 清空重导读不到。
 3. 选项/预设实现：单 FBX + 对话框 + 预设/自定义/静默；`ImportFBX` options 结构；`ExportFBXNative` 扩展 options。
 4. 语义回归：轮子/UCtank host 加 mask/ByEdge/edge_state 断言；`check_import_log.py` 接入。

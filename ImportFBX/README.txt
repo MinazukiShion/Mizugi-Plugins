@@ -1,7 +1,12 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.6
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.7
 ==================================================
 
 基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
+
+【v1.9.7 变更（2026-12-16，Max 2023 实机）】
+- raw mask 读取支持 **FBX 7.5+ 的 25 字节节点头（64 位偏移）**；Max 2023 写 **FBX 7700**（实测 M1），之前版本号 >=7500 直接 return，所以 Max 勾 Smoothing Groups 的文件全部回退成岛（`raw_mask_misses`）。现在 Max M1：`raw_mask_hits=1/misses=0, sg_islands=0`（小 96 面 / 大 5400 面；mask `1,2,4,3,0` 与重叠组 3 保留）。
+- N-only 文件从法线推断出的边改为 **derived**，不再写 `edge_state` 显式覆盖（之前 N-only 被标成 explicit，SG 里改分组会被推断边压住）。Max M2：`edge_state_explicit=0 derived=1`。
+- 仍限：不校验 mapping/Direct；只取第一个 ByPolygon；7.5+ 仅 raw mask 读取支持（ufbx 本身一直支持 7700）。
 
 【v1.9.6 变更（2026-12-16）】
 - 原始 ByPolygon mask 读取支持 **zlib 压缩数组（encoding=1）**（miniz）；之前只认未压缩数组，Max/Blender 大文件以及我们 v2.10 压缩后的导出全部读不到，会静默回退成布尔岛重编组（组号/重叠丢失、ByEdge 变 explicit）。实测修复后：v2.10 轮子文件 `raw_mask_hits=3/misses=0, sg_islands=0`；Blender UCtank `Smoothing Groups` 大文件 `raw_mask_hits=107/misses=0, sg_islands=0`（修前 11/96、58,965 岛）。

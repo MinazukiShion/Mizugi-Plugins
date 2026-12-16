@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.9.6
+//   ImportFBX for Metasequoia  v1.9.7\n//   v1.9.7: raw masks for FBX 7.5+ (25-byte node header; Max 2023 writes\n//   7700 with zlib masks); inferred edges are derived, not explicit overrides.
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
@@ -78,7 +78,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.6 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.7 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -130,6 +130,9 @@ struct RawFbxNode {
 static uint32_t RawU32(const std::vector<unsigned char> &b, size_t p) {
 	return (uint32_t)b[p] | ((uint32_t)b[p+1]<<8) | ((uint32_t)b[p+2]<<16) | ((uint32_t)b[p+3]<<24);
 }
+static uint64_t RawU64(const std::vector<unsigned char> &b, size_t p) {
+	return (uint64_t)RawU32(b,p) | ((uint64_t)RawU32(b,p+4) << 32);
+}
 static bool ParseRawFbxProperty(const std::vector<unsigned char> &b, size_t &p, size_t end, RawFbxNode &node) {
 	if (p >= end) return false;
 	unsigned char t = b[p++];
@@ -177,24 +180,33 @@ static bool ParseRawFbxProperty(const std::vector<unsigned char> &b, size_t &p, 
 	}
 	if (n > end-p) return false; p += n; return true;
 }
-static bool ParseRawFbxNode(const std::vector<unsigned char> &b, size_t &p, size_t limit, RawFbxNode &out, int depth = 0) {
-	if (depth > 64 || p+13 > limit) return false;
-	uint32_t endOffset = RawU32(b,p), propCount = RawU32(b,p+4), propBytes = RawU32(b,p+8);
-	if (propCount > propBytes) return false;
-	uint8_t nameLen = b[p+12]; p += 13;
-	if (nameLen == 0 || p+nameLen > limit || endOffset > limit || endOffset <= p) return false;
+static bool ParseRawFbxNode(const std::vector<unsigned char> &b, size_t &p, size_t limit, RawFbxNode &out, bool wide, int depth = 0) {
+	// FBX binary >= 7.5 uses 64-bit node header (25 bytes); 7.0-7.4 uses 13.
+	const size_t hdr = wide ? 25 : 13;
+	if (depth > 64 || p + hdr > limit) return false;
+	uint64_t endOffset = 0, propCount = 0, propBytes = 0;
+	uint8_t nameLen = 0;
+	if (wide){
+		endOffset = RawU64(b,p); propCount = RawU64(b,p+8); propBytes = RawU64(b,p+16);
+		nameLen = b[p+24]; p += 25;
+	}else{
+		endOffset = RawU32(b,p); propCount = RawU32(b,p+4); propBytes = RawU32(b,p+8);
+		nameLen = b[p+12]; p += 13;
+	}
+	if (propCount > propBytes || propCount > 10000000ull) return false;
+	if (nameLen == 0 || p + nameLen > limit || endOffset > limit || endOffset <= p) return false;
 	out.name.assign((const char*)&b[p], nameLen); p += nameLen;
-	size_t propEnd = p+(size_t)propBytes;
+	size_t propEnd = p + (size_t)propBytes;
 	if (propEnd > limit || propEnd > endOffset) return false;
-	for (uint32_t i = 0; i < propCount; i++) if (!ParseRawFbxProperty(b,p,propEnd,out)) return false;
+	for (uint64_t i = 0; i < propCount; i++) if (!ParseRawFbxProperty(b,p,propEnd,out)) return false;
 	if (p != propEnd) return false;
-	if (endOffset > propEnd+13){
-		size_t childLimit = (size_t)endOffset-13;
-		while (p+13 <= childLimit){
-			bool zero = true; for (int z = 0; z < 13; z++) if (b[p+z]){ zero = false; break; }
-			if (zero){ p += 13; break; }
+	if (endOffset > (uint64_t)propEnd + hdr){
+		size_t childLimit = (size_t)endOffset - hdr;
+		while (p + hdr <= childLimit){
+			bool zero = true; for (size_t z = 0; z < hdr; z++) if (b[p+z]){ zero = false; break; }
+			if (zero){ p += hdr; break; }
 			RawFbxNode child;
-			if (!ParseRawFbxNode(b,p,childLimit,child,depth+1)) return false;
+			if (!ParseRawFbxNode(b,p,childLimit,child,wide,depth+1)) return false;
 			out.children.push_back(std::move(child));
 		}
 		p = (size_t)endOffset;
@@ -229,13 +241,19 @@ static void LoadRawFbxSmoothing(const wchar_t *path, FBXImportContext &ctx) {
 	static const unsigned char magic[20] = {'K','a','y','d','a','r','a',' ','F','B','X',' ','B','i','n','a','r','y',' ',' '};
 	if (memcmp(bytes.data(),magic,sizeof(magic)) != 0) return;
 	uint32_t version = RawU32(bytes,23);
-	if (version < 7000 || version >= 7500) return;
+	// FBX 7.0-7.4: 13-byte node header. FBX 7.5+ (7500/7700, e.g. 3ds Max
+	// 2023 writes 7700): 25-byte node header with 64-bit offsets. Max SG-on
+	// files are 7700, so rejecting >=7500 made every Max smoothing group fall
+	// back to boolean islands.
+	if (version < 7000) return;
+	const bool wide = version >= 7500;
+	const size_t hdr = wide ? 25 : 13;
 	size_t pos = 27;
-	while (pos+13 <= bytes.size()){
-		bool zero = true; for (int z = 0; z < 13; z++) if (bytes[pos+z]){ zero = false; break; }
+	while (pos + hdr <= bytes.size()){
+		bool zero = true; for (size_t z = 0; z < hdr; z++) if (bytes[pos+z]){ zero = false; break; }
 		if (zero) break;
 		RawFbxNode node;
-		if (!ParseRawFbxNode(bytes,pos,bytes.size(),node)) break;
+		if (!ParseRawFbxNode(bytes,pos,bytes.size(),node,wide)) break;
 		CollectRawSmoothing(node,ctx);
 	}
 }
@@ -645,13 +663,17 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 					obj->SetFaceEdgeCrease(kv->second[i].face, kv->second[i].edge, 0.0f);
 			hasExplicitSmoothing = false;
 		}
-		bool hasEdgeState = hasExplicitSmoothing || inferEdgeState;
+		// `edge_state` means "explicit edge override" for SG. Edges inferred
+		// from normals (N-only files) are derived, not authored overrides: do
+		// not set the flag, otherwise SG group edits would be silently locked
+		// out by creases we only guessed from normals.
+		bool hasEdgeState = hasExplicitSmoothing;
 		if (hasEdgeState){
 			obj->AllocUserData(ctx.edgeStateUid);
 			char enabled = 1;
 			obj->SetUserData(ctx.edgeStateUid, &enabled);
 			ctx.edgeStateExplicitCount++;
-		}else if (derivedExplicitEdges){
+		}else if (derivedExplicitEdges || inferEdgeState){
 			ctx.edgeStateDerivedCount++;
 		}
 		if (hasRawFaceMasks){
