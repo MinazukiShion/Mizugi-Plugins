@@ -121,6 +121,13 @@
 - Import v1.9.7：raw 读取支持 7.5+/7700；M1/M1-large `raw_mask_hits=1/0, islands=0`；M2 推断边改为 derived。
 - **阻塞**：Max 2023 拒绝导入我们的导出（`importFile=false`；旧 v2.7 也失败）；Max/Blender 文件正常；已排除材质/UV/法线/平滑/边/层/压缩/模板/SceneInfo/core-only；根因待定位（见 `docs/MAX_2023_FINDINGS.md`）。在此之前 Max 预设未验证。
 
+### 2.83 Max 2023 导入兼容修复（v2.11）
+
+- 根因（二进制对照/换件）：footer padding 位置、`LayerElementSmoothing` Version 101（Max 崩溃；必须 102）、`FileId`/`CreationTime` 需成对一致。
+- 修复后 Max 2023 三个预设全部导入成功（3 对象，3152/480/9792 面）。
+- **层序差异**：Max 只取第一个 Smoothing 层——`Max 平滑组`（ByPolygon）组逐面一致；`锁定外观`（Normals）SG 开时 Max 反推组；`通用`（ByEdge 第一）在 Max SG 开时拿不到 mask。Blender 要 ByEdge 第一才能编辑锐边。**单一全通道文件不能同时满足两端**；默认预设/选项需按目标选择层序（给 Max 用 MaxSG 或 ByPolygon 第一；给 Blender 用 ByEdge 第一）。
+- 仍待：M3、全通道 profile 重构、法线逐角核对。
+
 ### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 
 - `轮子另一种2.fbx`（ByEdge[0]+ByPolygon[1]，无 N）：sharp=14,237 = ByEdge 硬边数；custom 开关无影响 → **Blender 读第一层 ByEdge，忽略第二层 ByPolygon**。

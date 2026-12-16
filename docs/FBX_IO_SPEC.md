@@ -31,9 +31,13 @@
   - Max 勾 Smoothing Groups（M1）实测：ByPolygon 位掩码 1×24、2×24、4×24、**3×12（重叠）**、0×12（flat）；Max 导入 SG 开时组完整还原（含重叠）、SG 关时组为 0；N-only（M2）SG 开时 Max 从法线反推组。
   - Blender 各模式与读取规则（官方文档 + 5.3 探测）；Max 组/法线互斥（官方文档）。
   - **ImportFBX v1.9.7**：raw mask 支持 7.5+ 节点头 + zlib；Max M1/M1-large raw 命中 1/0、无回退；M2 推断边为 derived（不再 explicit）。
-- **待验证 / 阻塞**：
-  - **Max 2023 目前拒绝导入我们的 FBX 导出**（`importFile` 返回 false、0 对象；Max/Blender 自己的文件可导入；旧 v2.7 与 v2.10 均失败；已排除材质/UV/法线/平滑/边/层/压缩/模板/SceneInfo/core-only 等，根因待定位）。**在此修复前，MaxSG/全通道在 Max 上不成立**；详见 `docs/MAX_2023_FINDINGS.md`。
-  - M3（Max 自定义法线）未生成；Max 导入开关的“我们文件”实测待导出器修复；Max 9/2023 差异；`原版` MQ FBX 坏在哪些场景（不依赖）。
+- **已修复（ExportFBXNative v2.11，2026-12-16）**：Max 2023 现在能导入我们的三个预设（3 对象、面数 3152/480/9792）。根因是 **footer padding 位置**、**LayerElementSmoothing Version 101→102**、**FileId/CreationTime 成对一致**；详见 `docs/MAX_2023_FINDINGS.md`。
+- **Max 2023 层序实测（重要）**：Max 只按**第一个** Smoothing 层取组。
+  - `FBX Max 平滑组`（仅 ByPolygon）→ SG 开：组 = mask 逐面一致（含重叠）；SG 关：全 0。
+  - `FBX 锁定外观`（仅 Normals）→ SG 开：Max 从法线反推组；SG 关：全 0。
+  - `FBX 通用 / Blender 可编辑`（ByEdge 第一、ByPolygon 第二）→ Max SG 开读到 **ByEdge 层**，组不是 mask；**不要给 Max SG 开用通用预设**。
+  - 因此 **Max 与 Blender 对第一层的要求相反**：单一全通道文件无法同时让 Max SG 开拿到组、Blender 拿到可编辑锐边；**选项/预设必须显式选目标**，默认“通用/全通道”需重构（见下）。
+- **待验证**：M3（Max 自定义法线）；Max 导入后法线/外观逐角核对；Max 实机导出→再导入闭环；Max 9/2023 差异。
 - Max 2023 位置：`D:\Autodesk\autodesk\3ds Max 2023`；桌面 `Change Graphics Mode - 3ds Max 2023.lnk` = `3dsmax.exe -h`；`3dsmax.exe -U MAXScript <script>` 可自动运行（已用）。
 
 ---
@@ -195,7 +199,7 @@
 - 默认预设确定：**通用/全通道（外观优先）**。
 - 本规格文档。
 
-**当前最大阻塞**：Max 2023 无法导入我们的 FBX（`importFile=false`；旧 v2.7 与 v2.10 都失败；Max/Blender 文件正常）。在修复前，Max 预设/全通道的 Max 侧验收无法通过；P0 变为“修导出器 Max 兼容 + 取得 Max 错误日志”。
+**2026-12-16 更新**：Max 2023 导入兼容已修复（v2.11）；三个预设均可导入。新发现 **Max/Blender 第一层要求相反**（Max 要 ByPolygon 第一才能拿组；Blender 要 ByEdge 第一才能编辑锐边），因此“通用/全通道”的层序必须按目标/选项决定，不能再假设一个文件通吃；默认预设需据此重构（外观优先时 Normals 为准；给 Max 用 MaxSG 或 ByPolygon 第一；给 Blender 用 ByEdge 第一）。
 
 待做（顺序）
 1. **修导出器 Max 兼容**（P0；见 `docs/MAX_2023_FINDINGS.md`；拿错误文本 → 定位 → 修 → Max 实机导入 0→1）；生成 M3；实测我们的文件在 Max SG 开/关。

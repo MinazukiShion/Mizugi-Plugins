@@ -58,7 +58,31 @@ Max FBX 导入日志：`C:\Users\LENOVO\Documents\3dsmax\FBX\3dsMax2023_X64\Logs
 - 待做：重写/对照导出器 core（可先做一个“Blender 能导入、Max 也能导入”的最小 core 回归文件，再加层）；修好后才能验证 MaxSG/全通道预设。
 - 证据/诊断脚手架：`audit/tools/fbxswap2.py`、`audit/max_ref/*`（M1/M2、日志、swap 变体）。
 
-## 4. 待做
+## 4. 导出器 Max 兼容已修复（v2.11，2026-12-16）
+
+三个根因（全部由二进制对照/换件定位；详见上方 3.1）：
+1. **footer padding** 必须在 `f1` 之后（已修，提交 `4097217`）。
+2. **`LayerElementSmoothing` Version 必须 102**；101 在 Max 崩溃（已修）。在 Blender 骨架里逐层加回验证：UV/法线/UV+法线正常；**只有 Smoothing 层 Version 101 崩溃**；改 102 后 ByPolygon / ByEdge 都能导入。
+3. **`FileId` + `CreationTime` 必须成对一致**；单换任一个都失败；改用已验证对（Blender 的 FileId + `1970-01-01 10:00:00:000`）后，完整导出（含材质/层/3 对象）导入成功。这两个是元数据，不影响内容。
+
+### 4.1 Max 2023 实机导入实测（v2.11）
+
+三个预设全部导入成功：`objects=3`，面数 3152/480/9792。
+
+| 文件 / Max 导入 SG | Max 结果 |
+|---|---|
+| `FBX Max 平滑组`（仅 ByPolygon） | SG 开：组 = mask，**逐面一致**（obj119 0x2695/1x263/2x99/4x64/8x31；obj1 0x216/1x192/2x72；obj3 0x5460/1x4284/5x48；含重叠 8 等）；SG 关：全 0 |
+| `FBX 锁定外观`（仅 Normals） | SG 开：Max 从法线反推组（obj119 0/1/2；obj1 1/2/4/0；obj3 0/5/6）；SG 关：全 0 |
+| `FBX 通用 / Blender 可编辑`（ByEdge 第一、ByPolygon 第二） | SG 开：读到 **ByEdge 层**，组不是 mask（obj119 0x1872/1x912/2x346/4x22；obj3 5/6/3/1/14/9 等）；SG 关：全 0 |
+
+**重要结论**：Max 2023 只按**第一个 Smoothing 层**取组；Blender 也只读第一层，但要求 ByEdge 第一才能编辑锐边。**两者对层序的要求相反**：
+- Max SG 开要 ByPolygon 第一（或只写 ByPolygon）→ 用 `FBX Max 平滑组`。
+- Blender 可编辑要 ByEdge 第一 → 用 `FBX 通用 / Blender 可编辑`。
+- 因此默认“通用/全通道”不能同时让 Max SG 开拿到组；后续**选项/预设必须显式选目标**（或允许层序/按目标切层）：`通用/全通道` 需重新定义（建议外观优先时以 Normals 为准、并明确 Max 侧用 MaxSG 或把 ByPolygon 放第一）。
+- `FBX Max 平滑组` 已验证可给 Max（组逐面一致）；`FBX 锁定外观` 可给 Max（Normals；SG 关保外观、SG 开由 Max 反推组）。
+- 仍待：M3（Max 自定义法线）、Max 导入后法线/外观逐角核对、Max 实机导出再导入闭环、选项/全通道 profile 重构。
+
+## 5. 待做
 
 1. **修导出器 Max 兼容**（P0；目前 Max 完全读不了我们的文件；Max 预设未验证 → 不能宣称 Max 往返）。
 2. 生成 M3（Max 自定义法线）并验证。

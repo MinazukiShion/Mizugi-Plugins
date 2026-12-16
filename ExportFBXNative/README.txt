@@ -1,7 +1,20 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.10
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.11
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.11 变更（2026-12-16）— 真实 3ds Max 2023 兼容】
+- 修复 Max 2023 导入时**静默失败/崩溃**（importFile 返回 false、0 对象、无错误提示）的三个根因（由 FBX 二进制对照定位）：
+  1. **footer padding 位置**：padding 必须在 `f1` magic 之后，不能放在 top-level null 与 `f1` 之间（Blender/ufbx 容忍，Max FBX SDK 拒绝）。
+  2. **LayerElementSmoothing Version 必须是 102**；101 会让 Max 崩溃（EXCEPTION_ACCESS_VIOLATION）。
+  3. **FileId 与 CreationTime 必须成对一致**；改用已验证可被 Max 接受的固定对（Blender 5.3 FBX 的 FileId + `1970-01-01 10:00:00:000`）。这两个字段只是元数据，不影响几何/层。
+- 实测（Max 2023.3）：三个预设 **全部导入成功**（3 对象、面数 3152/480/9792）。
+- 重要发现：Max 2023 只按**第一个** Smoothing 层取组：
+  - `FBX Max 平滑组`（仅 ByPolygon）→ Max SG 开：组与 mask **完全一致**（含重叠 5/6/9/14）；SG 关：全 0。
+  - `FBX 锁定外观`（仅 Normals）→ Max SG 开：Max 从法线反推组；SG 关：全 0。
+  - `FBX 通用 / Blender 可编辑`（ByEdge 第一、ByPolygon 第二）→ Max SG 开时读到 **ByEdge 层**，组不是 mask（**不要把通用预设给 Max SG 开用**）。Blender 仍需 ByEdge 第一层。
+  - 结论：Max 与 Blender 对“第一层”的要求相反，**单一全通道文件无法同时让 Max SG 开拿到组、Blender 拿到锐边**；后续选项/预设必须显式选择目标（Max 用 MaxSG，Blender 用通用/可编辑；或按层序微调）。
+- Blender/ufbx/validator/轮子往返仍正常（DONE failures=0）。
 
 【v2.10 变更（2026-12-16）】
 - **FBX 数组 zlib 压缩**（encoding=1；压不小则回退 raw；内置 `third_party/miniz`，MIT 许可）。Max/Blender 都压缩数组，我们之前全 raw，是文件 4–8 倍大的主因。日志新增 `Arrays: compressed=... raw=... raw_bytes=... stored_bytes=...`。
