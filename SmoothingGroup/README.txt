@@ -5,7 +5,7 @@ SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.16
 - MQX 持久化新增两个来源标记：
   - `AuthorNormals`（对象 userdata `author_normals`）：保存作者法线标记，重开后 SG 不再把它当“可自动接管”的派生法线；
   - `MaskFallback`（对象 userdata `sgmask_fallback`）：保存“组是回退合成岛”的标记，重开后不会被误当原始组。
-- 说明：写入/恢复代码已接入 `OnSaveDocument`/`Restore`；端到端（MQX 保存→重开）验证待补（当前测试宿主 `SaveDocument` 默认 ID 未产出 MQX；需真实 MQ 保存/重开或补齐测试 ID）。
+- 验证：**已实机通过**（MQX 保存→重开，用户确认 OK）；`AuthorNormals`/`MaskFallback` 可跨保存/重开恢复。
 - 兼容：无这些标签的旧 MQX 行为不变；SG 读取侧已在 v3.16 用“无真实 mask”兜底。
 
 【v3.16 变更（2026-12-16）】

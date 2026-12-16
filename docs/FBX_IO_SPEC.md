@@ -151,7 +151,7 @@
 - G：face userdata `sgmask`；标记 `sgmask_fallback`、`0-1` 来源。
 - S：对象 userdata `edge_state`（explicit/derived）+ crease 0.5°；SGIO 存 `SG`、`EdgeState`。
 - N：FIX + `author_normals`（仅对象 userdata，**当前不持久化**）；SG 预览写 FIX；快照/`自带法线`/保存会改变可见状态。
-- **已做（SGIO v1.6）**：`author_normals` 与 `sgmask_fallback` 写入/恢复 MQX（`<AuthorNormals>`/`<MaskFallback>`）；端到端 MQX 保存/重开验证待补。仍待：来源/kind、权重持久化；预览/显示与保存/导出分离；`author_normals` 在“清空后重导”场景 SG 读到 0（v3.16 以“无真实 mask”兜底）。
+- **已做并验证（SGIO v1.6）**：`author_normals` 与 `sgmask_fallback` 写入/恢复 MQX（`<AuthorNormals>`/`<MaskFallback>`）；**实机 MQX 保存→重开验证 OK**（用户确认）。仍待：来源/kind、权重持久化；预览/显示与保存/导出分离；`author_normals` 在“清空后重导”场景 SG 读到 0（v3.16 以“无真实 mask”兜底）。
 - **选项**：导出 v2.13 / 导入 v1.9.8 已实现（见 §6）。
 - 导出读的是文档当前状态；`Normals=作者` 时只取作者；不能把预览当作者。
 

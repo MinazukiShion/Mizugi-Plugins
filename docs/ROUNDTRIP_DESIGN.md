@@ -129,7 +129,9 @@
 - **v2.12 预设重构**：`通用/全通道（默认）` = Normals + **ByPolygon 第一** + ByEdge 第二；`Max 平滑组` = Normals + ByPolygon；`锁定外观` = Normals；`Blender 可编辑` = **ByEdge 第一** + ByPolygon、无 Normals。Max 实测：通用/Max 的 SG 开组 = mask 逐面一致；Blender 可编辑单对象 sharp=4417；轮子三预设往返 0 failures；validator PASS。
 - **v2.13/v1.9.8 选项对话框**：导出（目标+Normals/ByEdge/ByPolygon/层序）与导入（作者法线/推断锐边/ByEdge 显式/回退）均已实现，INI 预填，`FBX_OPTIONS_SILENT=1` 自动化。
 - **法线往返/M3**：Max SG off 导入→导出，`locked/universal/maxsg` 及 Max M1/M2 逐角法线 **max 0.0000°**；`max_M3_custom.fbx` 导入 MQ → `author_normal_meshes=3`、`edge_state_derived=3`。obj3 面/顶点序被 Max 重排但法线逐角一致。
-- 仍待：Max SG 开时法线外观核对、多套命名预设/单 FBX 类型、来源持久化、flat 面/权重/按对象 auto-adopt。
+- **SGIO v1.6 来源持久化**：`author_normals`/`sgmask_fallback` 写入 MQX，**实机保存→重开验证 OK**（用户确认）。
+- **官方对齐（v2.14/v1.9.9）**：官方 FBX/OBJ 导入导出为“选项 + 内置预设下拉 + 恢复默认”，无命名预设管理器；本插件已对齐并移除保存/删除预设行，详见 `docs/OFFICIAL_IO_REFERENCE.md`。
+- 仍待：Max SG 开时法线外观核对、flat 面/权重/按对象 auto-adopt、1test2/5Cockpit2 导出大小实测、清理测试件。
 
 ### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 
