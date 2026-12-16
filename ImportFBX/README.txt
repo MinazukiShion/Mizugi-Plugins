@@ -1,7 +1,16 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.7
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.8
 ==================================================
 
 基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
+
+【v1.9.8 变更（2026-12-16）— 导入选项对话框】
+- 导入时弹出 **FBX 导入选项**（2×2 开关；可取消）：
+  - 保留作者法线 (FIX)（默认开）：关→不写 FIX/author 标记；MQ 自动法线。
+  - N-only 推断锐边（默认开）：关→N-only 不生成推断边/edge_state。
+  - ByEdge 作为显式覆盖（默认开）：关→忽略 ByEdge 层（不锁显式边）。
+  - raw 组失败时回退（默认开）：关→读不到原始 ByPolygon mask 时不造岛组（WARN `fallback disabled`）。
+- 选择写入 `%APPDATA%\tetraface\Metasequoia4_x64\fbx_import.ini` 预填；`FBX_OPTIONS_SILENT=1`（以及后台加载/缩略图）跳过对话框。
+- 已验证：`author=0` 导入 Max M1 → `author_normal_meshes=0 author_marker_stored=0`；`infer=0` 导入 M2 → 无推断 edge_state；静默默认下轮子三预设往返 0 failures。
 
 【v1.9.7 变更（2026-12-16，Max 2023 实机）】
 - raw mask 读取支持 **FBX 7.5+ 的 25 字节节点头（64 位偏移）**；Max 2023 写 **FBX 7700**（实测 M1），之前版本号 >=7500 直接 return，所以 Max 勾 Smoothing Groups 的文件全部回退成岛（`raw_mask_misses`）。现在 Max M1：`raw_mask_hits=1/misses=0, sg_islands=0`（小 96 面 / 大 5400 面；mask `1,2,4,3,0` 与重叠组 3 保留）。

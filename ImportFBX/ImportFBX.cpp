@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.9.7\n//   v1.9.7: raw masks for FBX 7.5+ (25-byte node header; Max 2023 writes\n//   7700 with zlib masks); inferred edges are derived, not explicit overrides.
+//   ImportFBX for Metasequoia  v1.9.8\n//   v1.9.8: raw masks for FBX 7.5+ (25-byte node header; Max 2023 writes\n//   7700 with zlib masks); inferred edges are derived, not explicit overrides.
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <utility>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@
 #include <set>
 #include <algorithm>
 #include "MQBasePlugin.h"
+#include "MQWidget.h"
 #include "ufbx.h"
 #include "../ExportFBXNative/third_party/miniz/miniz.h"
 
@@ -78,7 +80,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.7 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.8 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -89,7 +91,14 @@ public:
 	virtual BOOL ImportFile(int index, const wchar_t *filename, MQDocument doc);
 };
 
+struct FBXImportOptions {
+	bool keepAuthorNormals = true;   // restore FBX corner normals as MQ FIX
+	bool inferEdgesNOnly = true;     // N-only files: infer edge state from normals
+	bool useExplicitByEdge = true;   // honour a genuine ByEdge layer as explicit override
+	bool fallbackGroups = true;      // raw mask unavailable: rebuild boolean-island groups
+};
 struct FBXImportContext {
+	FBXImportOptions options;
 	MQDocument doc;
 	std::map<ufbx_material*, int> materials;
 	std::map<std::string, UINT> uvChannelByName; // FBX uv set name -> MQ channel ID
@@ -120,6 +129,80 @@ struct FBXImportContext {
 	// consuming the per-geometry cursor once per instance.
 	std::map<const ufbx_mesh*, const std::vector<int32_t>*> rawMaskCache;
 };
+
+// ---------------------------------------------------------------------------
+// Import options dialog + persisted choices. FBX_OPTIONS_SILENT=1,
+// background loading and thumbnail mode skip the dialog.
+// ---------------------------------------------------------------------------
+static std::wstring ImportIniPath() {
+	wchar_t appdata[MAX_PATH] = {0};
+	DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH) return L"";
+	std::wstring dir = std::wstring(appdata) + L"\\tetraface\\Metasequoia4_x64";
+	CreateDirectoryW(dir.c_str(), NULL);
+	return dir + L"\\fbx_import.ini";
+}
+static int ImportIniGet(const wchar_t *key, int def) {
+	std::wstring p = ImportIniPath();
+	if (p.empty()) return def;
+	return (int)GetPrivateProfileIntW(L"import", key, def, p.c_str());
+}
+static void ImportIniSet(const wchar_t *key, int value) {
+	std::wstring p = ImportIniPath();
+	if (p.empty()) return;
+	std::wstring v = std::to_wstring(value);
+	WritePrivateProfileStringW(L"import", key, v.c_str(), p.c_str());
+}
+class FBXImportDialog : public MQDialog {
+public:
+	MQCheckBox *author, *infer, *byedge, *fallback;
+	FBXImportDialog(MQWindowBase &parent, const FBXImportOptions &init);
+};
+FBXImportDialog::FBXImportDialog(MQWindowBase &parent, const FBXImportOptions &init) : MQDialog(parent) {
+	SetTitle(L"FBX 导入选项");
+	MQFrame *root = CreateVerticalFrame(this);
+	MQFrame *rowA = CreateHorizontalFrame(root);
+	author = CreateCheckBox(rowA, L"保留作者法线 (FIX)");
+	author->SetChecked(init.keepAuthorNormals);
+	infer = CreateCheckBox(rowA, L"N-only 推断锐边");
+	infer->SetChecked(init.inferEdgesNOnly);
+	MQFrame *rowB = CreateHorizontalFrame(root);
+	byedge = CreateCheckBox(rowB, L"ByEdge 作为显式覆盖");
+	byedge->SetChecked(init.useExplicitByEdge);
+	fallback = CreateCheckBox(rowB, L"raw 组失败时回退");
+	fallback->SetChecked(init.fallbackGroups);
+	CreateLabel(root, L"提示：关闭作者法线→用 MQ 自动法线；关闭推断→N-only 不生成锐边。");
+	CreateLabel(root, L"关闭 ByEdge 显式→边不锁定；关闭回退→读不到 mask 时不造组。");
+	MQFrame *btns = CreateHorizontalFrame(root);
+	MQButton *ok = CreateButton(btns, L"确定");
+	ok->SetDefault(true);
+	ok->SetModalResult(MQDialog::DIALOG_OK);
+	MQButton *cancel = CreateButton(btns, L"取消");
+	cancel->SetCancel(true);
+	cancel->SetModalResult(MQDialog::DIALOG_CANCEL);
+}
+static bool ResolveImportOptions(FBXImportOptions &out, bool silent) {
+	out = FBXImportOptions();
+	if (ImportIniPath().size() > 0) {
+		out.keepAuthorNormals = ImportIniGet(L"author", out.keepAuthorNormals ? 1 : 0) != 0;
+		out.inferEdgesNOnly = ImportIniGet(L"infer", out.inferEdgesNOnly ? 1 : 0) != 0;
+		out.useExplicitByEdge = ImportIniGet(L"byedge", out.useExplicitByEdge ? 1 : 0) != 0;
+		out.fallbackGroups = ImportIniGet(L"fallback", out.fallbackGroups ? 1 : 0) != 0;
+	}
+	if (silent) return true;
+	MQWindow mainwin = MQWindow::GetMainWindow();
+	FBXImportDialog dlg(mainwin, out);
+	if (dlg.Execute() != MQDialog::DIALOG_OK) return false;
+	out.keepAuthorNormals = dlg.author->GetChecked();
+	out.inferEdgesNOnly = dlg.infer->GetChecked();
+	out.useExplicitByEdge = dlg.byedge->GetChecked();
+	out.fallbackGroups = dlg.fallback->GetChecked();
+	ImportIniSet(L"author", out.keepAuthorNormals ? 1 : 0);
+	ImportIniSet(L"infer", out.inferEdgesNOnly ? 1 : 0);
+	ImportIniSet(L"byedge", out.useExplicitByEdge ? 1 : 0);
+	ImportIniSet(L"fallback", out.fallbackGroups ? 1 : 0);
+	return true;
+}
 
 struct RawFbxNode {
 	std::string name;
@@ -483,14 +566,16 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 		for (size_t mi = 0; mi < mesh->materials.count; mi++)
 			matMap[mi] = ImportMaterial(ctx, mesh->materials.data[mi]);
 
-		bool hasExplicitSmoothing = mesh->edge_smoothing.count > 0 && mesh->edge_smoothing.count == mesh->edges.count;
+		bool hasExplicitSmoothing = ctx.options.useExplicitByEdge && mesh->edge_smoothing.count > 0 && mesh->edge_smoothing.count == mesh->edges.count;
 		const std::vector<int32_t> *rawFaceMasks = RawMasksForMeshCached(ctx, mesh);
 		bool hasRawFaceMasks = rawFaceMasks != NULL;
 		// ByPolygon, ByEdge and normal-discontinuity inference are independent
 		// sources. Raw masks always win over inferred creases; ByEdge is kept
 		// independently even when ByPolygon is also present.
-		bool hasFaceSmoothing = mesh->face_smoothing.count > 0 && mesh->face_smoothing.count == mesh->faces.count;
-		bool inferEdgeState = !hasRawFaceMasks && !hasExplicitSmoothing && !hasFaceSmoothing && mesh->vertex_normal.exists;
+		bool hasFaceSmoothing = ctx.options.fallbackGroups && mesh->face_smoothing.count > 0 && mesh->face_smoothing.count == mesh->faces.count;
+		bool inferEdgeState = ctx.options.inferEdgesNOnly && !hasRawFaceMasks && !hasExplicitSmoothing && !hasFaceSmoothing && mesh->vertex_normal.exists;
+		if (!hasRawFaceMasks && mesh->face_smoothing.count > 0 && !ctx.options.fallbackGroups)
+			FBXLog("WARN: raw ByPolygon masks unavailable for %s; fallback disabled by options (no groups imported)", mesh->name.data ? mesh->name.data : "?");
 		if (hasRawFaceMasks) obj->AllocFaceUserData(ctx.sgMaskUid);
 		std::map<std::pair<uint32_t,uint32_t>, size_t> edgeMap;
 		std::map<std::pair<uint32_t,uint32_t>, std::vector<FBXEdgeImport> > edgeIncidents;
@@ -542,7 +627,7 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 				}
 				// Restore authored split normals after MQ has generated defaults.
 				// Keep normals in world space; geometry_to_world uses inverse-transpose.
-				if (mesh->vertex_normal.exists){
+				if (ctx.options.keepAuthorNormals && mesh->vertex_normal.exists){
 					ufbx_vec3 fn = ufbx_get_vertex_vec3(&mesh->vertex_normal, corner);
 					fn = ufbx_transform_direction(&normalMatrix, fn);
 					double fl = sqrt(fn.x*fn.x + fn.y*fn.y + fn.z*fn.z);
@@ -835,6 +920,9 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 
 BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument doc)
 {
+	FBXImportOptions importOptions;
+	const bool silent = getenv("FBX_OPTIONS_SILENT") != NULL || IsBackground() || IsThumbnailMode();
+	if (!ResolveImportOptions(importOptions, silent)) return FALSE;
 	char path[MAX_PATH];
 	WideCharToMultiByte(CP_UTF8, 0, filename, -1, path, MAX_PATH, NULL, NULL);
 
@@ -852,6 +940,7 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 	FBXLog("nodes=%d", (int)scene->nodes.count);
 
 	FBXImportContext ctx;
+	ctx.options = importOptions;
 	ctx.doc = doc;
 	LoadRawFbxSmoothing(filename, ctx);
 	ctx.nativeMultiUV = doc->GetMaxUVChannelNum() > 1;
