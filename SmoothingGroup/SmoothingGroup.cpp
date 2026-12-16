@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.17
+//   SmoothingGroup for Metasequoia  v3.18
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -86,6 +86,7 @@ public:
 	virtual void OnEndDocument(MQDocument doc);
 	virtual void OnObjectSelected(MQDocument doc);
 	virtual void OnObjectModified(MQDocument doc);
+	virtual int OnReceiveUserMessage(MQDocument doc, DWORD src_product, DWORD src_id, const char *description, void *message);
 	virtual void OnUpdateObjectList(MQDocument doc);
 	virtual BOOL OnUndo(MQDocument doc, int undo_state);
 	virtual BOOL OnRedo(MQDocument doc, int redo_state);
@@ -147,6 +148,18 @@ public:
 	void ClearFixedNormalsForObject(MQObject obj);
 	bool RestorePreviewNormals(MQDocument doc, bool clearAllWhenNoSnapshot);
 	std::map<UINT, PreviewObjectNormals> m_PreviewSnapshot;
+
+	// Author-normal rotation policy: authored/custom FIX normals must travel with
+	// a rigid geometry rotation. We keep a small vertex sample per authored
+	// object; on OnObjectModified we fit the rigid rotation and rotate its FIX
+	// normals. Derived preview normals are recomputed separately (FlushPreview).
+	struct AuthorSnapshot {
+		std::vector<int> vids;
+		std::vector<MQPoint> vpos;
+	};
+	std::map<UINT, AuthorSnapshot> m_AuthorSnapshots;
+	void EnsureAuthorSnapshots(MQDocument doc);
+	void RotateAuthorNormalsOnModify(MQDocument doc);
 
 #ifdef SG_AUTOTEST
 	// Build-time test hook (never compiled into the release DLL): drives the
@@ -704,7 +717,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.17";
+	return "Smoothing Group v3.18";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -958,11 +971,156 @@ void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 	if (redraw) RedrawAllScene();
 }
 
+//---------------------------------------------------------------------------
+// Author/custom normal rotation policy (N_custom)
+//   - Derived normals (SG preview / auto-adopt) are recomputed on edit/rotation
+//     through FlushPreview -> CreasePreview.
+//   - Authored normals (author_normals marker) are never overwritten by the
+//     preview. If the user rotates the geometry (vertices rewritten by native
+//     Rotate), MQ leaves MQOBJECT_NORMAL_FIX pointing in the old direction; we
+//     fit the rigid rotation from a vertex sample and rotate the FIX normals,
+//     so custom shading stays attached to the geometry. Non-rigid edits
+//     (scale/vertex tweaks) are left alone; only the snapshot is refreshed.
+//---------------------------------------------------------------------------
+static bool Mat3Inverse(const double a[3][3], double inv[3][3])
+{
+	double det = a[0][0]*(a[1][1]*a[2][2]-a[1][2]*a[2][1])
+	           - a[0][1]*(a[1][0]*a[2][2]-a[1][2]*a[2][0])
+	           + a[0][2]*(a[1][0]*a[2][1]-a[1][1]*a[2][0]);
+	if (fabs(det) < 1e-12) return false;
+	double id = 1.0 / det;
+	inv[0][0] = (a[1][1]*a[2][2]-a[1][2]*a[2][1])*id;
+	inv[0][1] = (a[0][2]*a[2][1]-a[0][1]*a[2][2])*id;
+	inv[0][2] = (a[0][1]*a[1][2]-a[0][2]*a[1][1])*id;
+	inv[1][0] = (a[1][2]*a[2][0]-a[1][0]*a[2][2])*id;
+	inv[1][1] = (a[0][0]*a[2][2]-a[0][2]*a[2][0])*id;
+	inv[1][2] = (a[0][2]*a[1][0]-a[0][0]*a[1][2])*id;
+	inv[2][0] = (a[1][0]*a[2][1]-a[1][1]*a[2][0])*id;
+	inv[2][1] = (a[0][1]*a[2][0]-a[0][0]*a[2][1])*id;
+	inv[2][2] = (a[0][0]*a[1][1]-a[0][1]*a[1][0])*id;
+	return true;
+}
+
+void SmoothingGroupPlugin::EnsureAuthorSnapshots(MQDocument doc)
+{
+	if (doc == NULL) return;
+	int auid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+	if (auid <= 0) return;
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL || !ObjectHasAuthorMarker(obj, auid)) continue;
+		UINT uid = obj->GetUniqueID();
+		if (m_AuthorSnapshots.find(uid) != m_AuthorSnapshots.end()) continue;
+		int nv = obj->GetVertexCount();
+		if (nv <= 0) continue;
+		AuthorSnapshot snap;
+		int step = nv > 256 ? (nv + 255) / 256 : 1;
+		for (int v = 0; v < nv; v += step){ snap.vids.push_back(v); snap.vpos.push_back(obj->GetVertex(v)); }
+		m_AuthorSnapshots[uid] = snap;
+	}
+}
+
+void SmoothingGroupPlugin::RotateAuthorNormalsOnModify(MQDocument doc)
+{
+	if (doc == NULL || m_InternalEdit) return;
+	EnsureAuthorSnapshots(doc);
+	int auid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+	if (auid <= 0) return;
+	for (auto &kv : m_AuthorSnapshots){
+		MQObject obj = doc->GetObjectFromUniqueID((int)kv.first);
+		if (obj == NULL) continue;
+		if (!ObjectHasAuthorMarker(obj, auid)) continue;
+		AuthorSnapshot &snap = kv.second;
+		size_t n = snap.vids.size();
+		int nv = obj->GetVertexCount();
+		if (n < 4 || n > (size_t)nv){ // topology changed: recapture, do nothing
+			snap.vids.clear(); snap.vpos.clear();
+			int step = nv > 256 ? (nv + 255) / 256 : 1;
+			for (int v = 0; v < nv; v += step){ snap.vids.push_back(v); snap.vpos.push_back(obj->GetVertex(v)); }
+			continue;
+		}
+		std::vector<MQPoint> cur(n);
+		for (size_t i = 0; i < n; ++i) cur[i] = obj->GetVertex(snap.vids[i]);
+		// Centroids.
+		double c0[3] = {0,0,0}, c1[3] = {0,0,0};
+		for (size_t i = 0; i < n; ++i){
+			c0[0] += snap.vpos[i].x; c0[1] += snap.vpos[i].y; c0[2] += snap.vpos[i].z;
+			c1[0] += cur[i].x; c1[1] += cur[i].y; c1[2] += cur[i].z;
+		}
+		for (int k = 0; k < 3; ++k){ c0[k] /= (double)n; c1[k] /= (double)n; }
+		// R ~= B * A^-1 with A=sum(o o^T), B=sum(n o^T).
+		double A[3][3] = {{0}}, B[3][3] = {{0}};
+		double oo[3][3] = {{0}}, nn[3][3] = {{0}};
+		for (size_t i = 0; i < n; ++i){
+			double o[3] = {snap.vpos[i].x-c0[0], snap.vpos[i].y-c0[1], snap.vpos[i].z-c0[2]};
+			double q[3] = {cur[i].x-c1[0], cur[i].y-c1[1], cur[i].z-c1[2]};
+			for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c){ A[r][c] += o[r]*o[c]; B[r][c] += q[r]*o[c]; }
+		}
+		double Ainv[3][3];
+		if (!Mat3Inverse(A, Ainv)){ for (size_t i=0;i<n;++i) snap.vpos[i]=cur[i]; continue; }
+		double R[3][3] = {{0}};
+		for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k) R[r][c] += B[r][k]*Ainv[k][c];
+		// Orthonormalize columns (Gram-Schmidt), force right-handed.
+		double e0[3] = {R[0][0], R[1][0], R[2][0]};
+		double l0 = sqrt(e0[0]*e0[0]+e0[1]*e0[1]+e0[2]*e0[2]); if (l0 < 1e-12){ for (size_t i=0;i<n;++i) snap.vpos[i]=cur[i]; continue; }
+		for (int k=0;k<3;++k) e0[k]/=l0;
+		double e1[3] = {R[0][1], R[1][1], R[2][1]};
+		double d01 = e0[0]*e1[0]+e0[1]*e1[1]+e0[2]*e1[2];
+		for (int k=0;k<3;++k) e1[k]-=d01*e0[k];
+		double l1 = sqrt(e1[0]*e1[0]+e1[1]*e1[1]+e1[2]*e1[2]); if (l1 < 1e-12){ for (size_t i=0;i<n;++i) snap.vpos[i]=cur[i]; continue; }
+		for (int k=0;k<3;++k) e1[k]/=l1;
+		double e2[3] = {e0[1]*e1[2]-e0[2]*e1[1], e0[2]*e1[0]-e0[0]*e1[2], e0[0]*e1[1]-e0[1]*e1[0]};
+		for (int r=0;r<3;++r){ R[r][0]=e0[r]; R[r][1]=e1[r]; R[r][2]=e2[r]; }
+		// Rigid check: residual of the fitted transform; non-rigid edits are skipped.
+		double maxErr = 0.0, diag = 0.0;
+		double mn[3] = {1e30,1e30,1e30}, mx[3] = {-1e30,-1e30,-1e30};
+		for (size_t i = 0; i < n; ++i){
+			double o[3] = {snap.vpos[i].x-c0[0], snap.vpos[i].y-c0[1], snap.vpos[i].z-c0[2]};
+			double p[3] = {c1[0]+R[0][0]*o[0]+R[0][1]*o[1]+R[0][2]*o[2],
+			               c1[1]+R[1][0]*o[0]+R[1][1]*o[1]+R[1][2]*o[2],
+			               c1[2]+R[2][0]*o[0]+R[2][1]*o[1]+R[2][2]*o[2]};
+			double dx=p[0]-cur[i].x, dy=p[1]-cur[i].y, dz=p[2]-cur[i].z;
+			double e=sqrt(dx*dx+dy*dy+dz*dz); if (e>maxErr) maxErr=e;
+			for (int k=0;k<3;++k){ double v=snap.vpos[i].x; (void)v; }
+			double ov[3]={snap.vpos[i].x,snap.vpos[i].y,snap.vpos[i].z};
+			for (int k=0;k<3;++k){ if (ov[k]<mn[k]) mn[k]=ov[k]; if (ov[k]>mx[k]) mx[k]=ov[k]; }
+		}
+		diag = sqrt((mx[0]-mn[0])*(mx[0]-mn[0])+(mx[1]-mn[1])*(mx[1]-mn[1])+(mx[2]-mn[2])*(mx[2]-mn[2]));
+		bool rigid = (maxErr <= 0.002*diag + 1e-4);
+		bool identity = true;
+		for (int r=0;r<3;++r) for (int c=0;c<3;++c){ double want=(r==c)?1.0:0.0; if (fabs(R[r][c]-want)>1e-4) identity=false; }
+		for (size_t i = 0; i < n; ++i) snap.vpos[i] = cur[i];
+		if (!rigid || identity) continue;
+		int nf = obj->GetFaceCount(), rotated = 0;
+		bool prevInternal = m_InternalEdit;
+		m_InternalEdit = true;
+		for (int fi = 0; fi < nf; ++fi){
+			int nvf = obj->GetFacePointCount(fi);
+			for (int ci = 0; ci < nvf; ++ci){
+				BYTE flag = 0; MQPoint np(0,0,0);
+				obj->GetFaceVertexNormal(fi, ci, flag, np);
+				if (flag != MQOBJECT_NORMAL_FIX) continue;
+				double x = R[0][0]*np.x + R[0][1]*np.y + R[0][2]*np.z;
+				double y = R[1][0]*np.x + R[1][1]*np.y + R[1][2]*np.z;
+				double z = R[2][0]*np.x + R[2][1]*np.y + R[2][2]*np.z;
+				double len = sqrt(x*x+y*y+z*z);
+				if (len < 1e-12) continue;
+				obj->SetFaceVertexNormal(fi, ci, MQOBJECT_NORMAL_FIX, MQPoint((float)(x/len),(float)(y/len),(float)(z/len)));
+				++rotated;
+			}
+		}
+		if (rotated > 0){ obj->UpdateNormal(); SGLog("author normals rotated: object=%d rotated=%d residual=%.6g diag=%.4g", (int)obj->GetUniqueID(), rotated, maxErr, diag); }
+		m_InternalEdit = prevInternal;
+	}
+}
+
 void SmoothingGroupPlugin::OnObjectModified(MQDocument doc)
 {
 #ifdef SG_AUTOTEST
 	SGLog("AUTOTEST OnObjectModified active=%d mode=%d", m_Active ? 1 : 0, m_PreviewMode);
 #endif
+	// Author/custom normals: rotate FIX with a rigid geometry rotation.
+	if (doc != NULL && !m_InternalEdit) RotateAuthorNormalsOnModify(doc);
 	// A transform can move child objects too, so refresh the whole preview.
 	MarkPreviewDirty(doc, true);
 }
@@ -2264,6 +2422,7 @@ void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int 
 	//    silently changing the saved appearance on open is worse than asking
 	//    the user to press "平滑组".
 	// Pressing "native normals" switches to auto normals; it is not re-adopted.
+	EnsureAuthorSnapshots(doc);
 	if (m_PreviewMode == -1 && !m_AutoAdoptChecked && doc != NULL && doc->GetObjectCount() > 0){
 		m_AutoAdoptChecked = true;
 		if (DocumentHasSGMasks(doc)){
@@ -2530,6 +2689,7 @@ void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, N
 	m_AutoAdoptChecked = false;
 	m_PreviewAutoAdopted = false;
 	m_PreviewSnapshot.clear();
+	m_AuthorSnapshots.clear();
 	m_UserDataID = -1;
 	m_UserDataDoc = NULL;
 	int uid = EnsureUserData(doc);
@@ -2611,6 +2771,25 @@ void SmoothingGroupPlugin::OnEndDocument(MQDocument doc)
 	m_PreviewMode = -1;
 	m_PreviewAutoAdopted = false;
 	m_PreviewSnapshot.clear();
+	m_AuthorSnapshots.clear();
+}
+
+int SmoothingGroupPlugin::OnReceiveUserMessage(MQDocument doc, DWORD, DWORD, const char *description, void *)
+{
+	if (doc == NULL || description == NULL) return 0;
+	// Automation hooks for the author-normal rotation policy (no effect unless a
+	// plugin explicitly sends these messages).
+	if (std::strcmp(description, "sg_author_snapshot") == 0){
+		EnsureAuthorSnapshots(doc);
+		SGLog("selftest author snapshot: %d objects", (int)m_AuthorSnapshots.size());
+		return 1;
+	}
+	if (std::strcmp(description, "sg_author_rotate") == 0){
+		RotateAuthorNormalsOnModify(doc);
+		SGLog("selftest author rotate done");
+		return 1;
+	}
+	return 0;
 }
 
 //---------------------------------------------------------------------------

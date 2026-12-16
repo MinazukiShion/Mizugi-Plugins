@@ -1,6 +1,14 @@
 SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.16
 =====================================================
 
+【v3.18 变更（2026-12-16）— N_derived/custom 旋转策略】
+- **N_derived**（SG 预览/自动接管法线）：仍随几何编辑/旋转重算（OnObjectModified → FlushPreview → CreasePreview）。
+- **N_custom**（作者法线，有 author_normals 标记）：不被预览覆盖；几何被刚体旋转时，按顶点样本拟合旋转矩阵并旋转其 FIX 法线，保持自定义外观贴随几何。
+  - 刚体判定：拟合残差 ≤ 0.002×包围盒对角线；非刚体编辑（缩放/改点）不旋转法线，只刷新快照。
+  - 实测（M3 三对象，绕 Z 90°）：残差 2.8e-14；导出法线与“原法线旋转 90°”最大差 **0.017°**（浮点舍入），>1° 为 0。
+  - 该旋转函数用 `sg_author_snapshot`/`sg_author_rotate` 用户消息做自测；真实触发在 `OnObjectModified`（host 直接改顶点不触发 MQ 事件，未在 host 里覆盖该接线）。
+- 待查：host 用 `InsertDocument` 导入 M3 后 `FindObjectUserData("author_normals")` 返回 0（直接打开正常）；可能影响“文件→导入到现有文档”场景，需要后续确认/修复。
+
 【v3.17 变更（2026-12-16）】
 - **按对象 auto-adopt**：混合文档（如 5Cockpit2：78 mask + 19 作者法线）不再整份跳过；只对“有真实 mask 且无 author_normals”的对象自动接管，作者法线对象保持不动（日志 `auto-adopt SG preview per-object (eligible=69 authored=19 nomask=9 fixed=1)`）。
 - **法线权重模式**：SG 面板新增 `Weight` 下拉：Uniform（默认）/ Angle / Area；预览/OBJ 导出/自动接管法线按所选权重平均（默认 Uniform 与旧行为一致）。
