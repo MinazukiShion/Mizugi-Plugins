@@ -55,11 +55,14 @@ if errorlevel 1 (
 if not exist "%OUT%" mkdir "%OUT%"
 
 echo.
-echo Compiling ExportFBXNative v2.7...
+echo Compiling ExportFBXNative v2.10...
 
 cl /nologo /std:c++17 /EHsc /O2 /W3 /utf-8 /D "_WINDOWS" /LD ^
   /I "%SDK%" ^
   "%SRC%" ^
+  "%~dp0third_party\miniz\miniz.c" ^
+  "%~dp0third_party\miniz\miniz_tdef.c" ^
+  "%~dp0third_party\miniz\miniz_tinfl.c" ^
   "%SDK%\MQPlugin.cpp" ^
   "%SDK%\MQInit.cpp" ^
   "%SDK%\MQBasePlugin.cpp" ^

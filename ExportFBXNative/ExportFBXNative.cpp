@@ -1,5 +1,5 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.9
+// ExportFBXNative for Metasequoia v2.10
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
 // per-corner normals, all available UV channels, and edge indices.
@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <stdarg.h>
 #include "MQBasePlugin.h"
+#include "third_party/miniz/miniz.h"
 #include "MQ3DLib.h"
 
 static const uint64_t FBX_MAX_OFFSET = 0xFFFFFFFFull;
@@ -113,16 +114,51 @@ public:
         if (v.size()>0xFFFFFFFFull) { m_ok=false; return; }
         PHead('R'); WU32((uint32_t)v.size()); m_buf.insert(m_buf.end(),v.begin(),v.end());
     }
+    // FBX binary arrays may be stored raw (encoding 0) or zlib-compressed
+    // (encoding 1). Max/Blender compress arrays; raw arrays made our files
+    // 4-8x larger. Compress when it actually shrinks the payload.
+    void WriteArrayPayload(char type,uint32_t count,const std::vector<unsigned char> &raw) {
+        if (raw.empty()){
+            PHead(type); WU32(count); WU32(0); WU32(0);
+            return;
+        }
+        mz_ulong bound=(mz_ulong)mz_compressBound((mz_ulong)raw.size());
+        std::vector<unsigned char> comp((size_t)bound);
+        mz_ulong clen=bound;
+        int rc=mz_compress2(comp.data(),&clen,raw.data(),(mz_ulong)raw.size(),6);
+        if (rc==MZ_OK && clen>0 && clen<raw.size()){
+            PHead(type); WU32(count); WU32(1); WU32((uint32_t)clen);
+            m_buf.insert(m_buf.end(),comp.begin(),comp.begin()+(size_t)clen);
+            m_arrayRawBytes+=raw.size(); m_arrayStoredBytes+=(size_t)clen; m_arrayCompressed++;
+        }else{
+            PHead(type); WU32(count); WU32(0); WU32((uint32_t)raw.size());
+            m_buf.insert(m_buf.end(),raw.begin(),raw.end());
+            m_arrayRawBytes+=raw.size(); m_arrayStoredBytes+=raw.size(); m_arrayUncompressed++;
+        }
+    }
     void PropI32Array(const std::vector<int32_t> &v) {
         if (v.size()>0xFFFFFFFFull || v.size()>0xFFFFFFFFull/4ull) { m_ok=false; return; }
-        PHead('i'); WU32((uint32_t)v.size()); WU32(0); WU32((uint32_t)(v.size()*4ull));
-        for (size_t i=0;i<v.size();++i) WU32((uint32_t)v[i]);
+        std::vector<unsigned char> raw(v.size()*4);
+        for (size_t i=0;i<v.size();++i){
+            uint32_t x=(uint32_t)v[i];
+            raw[i*4]=(unsigned char)(x&0xFF); raw[i*4+1]=(unsigned char)((x>>8)&0xFF);
+            raw[i*4+2]=(unsigned char)((x>>16)&0xFF); raw[i*4+3]=(unsigned char)((x>>24)&0xFF);
+        }
+        WriteArrayPayload('i',(uint32_t)v.size(),raw);
     }
     void PropF64Array(const std::vector<double> &v) {
         if (v.size()>0xFFFFFFFFull || v.size()>0xFFFFFFFFull/8ull) { m_ok=false; return; }
-        PHead('d'); WU32((uint32_t)v.size()); WU32(0); WU32((uint32_t)(v.size()*8ull));
-        for (size_t i=0;i<v.size();++i) WU64(DoubleBits(v[i]));
+        std::vector<unsigned char> raw(v.size()*8);
+        for (size_t i=0;i<v.size();++i){
+            uint64_t x=DoubleBits(v[i]);
+            for (int b=0;b<8;b++) raw[i*8+(size_t)b]=(unsigned char)((x>>(8*b))&0xFF);
+        }
+        WriteArrayPayload('d',(uint32_t)v.size(),raw);
     }
+    size_t ArrayRawBytes() const { return m_arrayRawBytes; }
+    size_t ArrayStoredBytes() const { return m_arrayStoredBytes; }
+    size_t ArrayCompressedCount() const { return m_arrayCompressed; }
+    size_t ArrayUncompressedCount() const { return m_arrayUncompressed; }
     void Abort() { if(m_fp){fclose(m_fp);m_fp=NULL;} m_buf.clear();m_nodes.clear();m_ok=false; }
     bool Flush() {
         if (!m_fp || !m_ok || !m_nodes.empty()) return false;
@@ -136,6 +172,7 @@ public:
 private:
     struct NodeState { uint32_t start,propStart,props,childStart; NodeState():start(0),propStart(0),props(0),childStart(0){} };
     FILE *m_fp; bool m_ok; std::vector<unsigned char> m_buf; std::vector<NodeState> m_nodes;
+    size_t m_arrayRawBytes=0,m_arrayStoredBytes=0,m_arrayCompressed=0,m_arrayUncompressed=0;
     void PHead(unsigned char t) { if(m_nodes.empty()){m_ok=false;return;} WU8(t); ++m_nodes.back().props; }
     void WU8(uint8_t v){m_buf.push_back(v);}
     void WU32(uint32_t v){m_buf.push_back((uint8_t)v);m_buf.push_back((uint8_t)(v>>8));m_buf.push_back((uint8_t)(v>>16));m_buf.push_back((uint8_t)(v>>24));}
@@ -276,6 +313,9 @@ static void WriteVideo(FbxWriter &w,int64_t id,const std::string &nodeName,const
 struct UVSetData {
     UINT id; std::string name; bool valid; std::vector<double> uv; std::vector<int32_t> indices;
     bool privateUV; int privateUid; uint32_t maxCorners;
+    // Deduplication map (u,v) -> index into uv; UVIndex is written as real
+    // IndexToDirect indices instead of 0..N-1 (unique UVs are usually 1-3%).
+    std::map<std::pair<double,double>,int32_t> uvLookup;
     UVSetData():id(0),valid(true),privateUV(false),privateUid(-1),maxCorners(0){}
 };
 enum class FBXPreset { Universal = 0, MaxSG = 1, LockedAppearance = 2 };
@@ -517,7 +557,15 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
                 }else read=obj->GetFaceChannelCoordinate(fi,originalCorner,u.id,uv);
                 if(!read){u.valid=false;uv=MQCoordinate(0,0);}
                 if(!Finite(uv.u)||!Finite(uv.v))return false;
-                u.uv.push_back(uv.u);u.uv.push_back(uv.v);u.indices.push_back((int32_t)u.indices.size());
+                std::pair<double,double> uvkey(uv.u,uv.v);
+                std::map<std::pair<double,double>,int32_t>::iterator uvit=u.uvLookup.find(uvkey);
+                int32_t uvIndex;
+                if(uvit==u.uvLookup.end()){
+                    uvIndex=(int32_t)(u.uv.size()/2);
+                    u.uvLookup[uvkey]=uvIndex;
+                    u.uv.push_back(uv.u);u.uv.push_back(uv.v);
+                }else uvIndex=uvit->second;
+                u.indices.push_back(uvIndex);
             }
             int a=v;
             int previousCorner=(originalCorner-1+n)%n;
@@ -702,7 +750,7 @@ static const char *ExportFileTypeName(int index){
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.9 (Universal / MaxSG / Locked Appearance)";}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.10 (Universal / MaxSG / Locked Appearance)";}
     virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
     virtual const char *EnumFileExt(int i){return i>=0&&i<3?"fbx":NULL;}
     virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options=MakeFBXOptions(index);return WriteFBX(filename,doc,options)?TRUE:FALSE;}
@@ -784,10 +832,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.9");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.10");w.End();w.End(true);
     unsigned char fid[16]={0};FILETIME ft;GetSystemTimeAsFileTime(&ft);memcpy(fid,&ft,8);DWORD pid=GetCurrentProcessId(),tick=GetTickCount();memcpy(fid+8,&pid,4);memcpy(fid+12,&tick,4);std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];sprintf(ct,"%04u-%02u-%02u %02u:%02u:%02u:%03u",(unsigned)now.wYear,(unsigned)now.wMonth,(unsigned)now.wDay,(unsigned)now.wHour,(unsigned)now.wMinute,(unsigned)now.wSecond,(unsigned)now.wMilliseconds);
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.9");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.10");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -868,9 +916,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.9: SUCCESS");
+    log.Line(L"ExportFBXNative v2.10: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
+    log.Line(L"Arrays: compressed=%llu raw=%llu raw_bytes=%.2f MB stored_bytes=%.2f MB (FBX array zlib encoding=1)",(unsigned long long)w.ArrayCompressedCount(),(unsigned long long)w.ArrayUncompressedCount(),(double)w.ArrayRawBytes()/1048576.0,(double)w.ArrayStoredBytes()/1048576.0);
     log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu coplanar_softened_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges,(unsigned long long)coplanarSoftenedTotal);
     log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; fixed_normals=%d",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeCustomNormals?1:0);
     log.Line(L"LayersWritten: byedge_meshes=%llu bypolygon_meshes=%llu normal_meshes=%llu fallback_normal_meshes=%llu",(unsigned long long)writtenByEdge,(unsigned long long)writtenByPolygon,(unsigned long long)writtenNormals,(unsigned long long)writtenFallbackNormals);

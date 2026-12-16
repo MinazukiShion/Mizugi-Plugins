@@ -88,7 +88,18 @@
 - 未做：**弯曲 flat 面**（非共面）仍全锐边；B 项（ByPolygon 0/1 Face 层 / flat 面编码）待 profile 设计。
 - 顺带发现：`轮子另一种2` Locked 往返 normals 不一致（13,088/50,672，max 0.706；改前改后一致），与共面无关，待排查；universal/maxsg 为 0。
 
-### 2.6 多 smoothing 层读取顺序（Blender 5.3 实测）
+### 2.6 导出体积（已实现 v2.10）
+
+- 根因：数组全 raw（Max/Blender 用 zlib encoding=1）+ UV 逐角 1:1 未去重 + 通道增加/逐角法线。
+- 已做：数组 zlib 压缩（miniz；压不小回退 raw）+ UV 去重（真实 UVIndex）。
+- 结果：UCtank universal 10.28→1.49MB、maxsg/locked 11.87→2.22MB；轮子另一种2 universal 1.66→0.15MB；UCtank 往返 0 failures；UV 逐角一致；validator/Blender 正常；1test2 预期 25→约 4–6MB（待重导出实测）。
+- 未做：按 profile 精简 Edges/层；JSON 细节见 `docs/EXPORT_SIZE_ANALYSIS.md`。
+
+### 2.7 SG 预览干扰（待 C2）
+
+- `轮子另一种2` Locked 往返 normals 13,088/50,672 不一致，**关 SG 插件后 0 failures**：原始 import（有 mask）激活 SG 预览；宿主清空文档再导入 Locked（无 mask、作者法线）时预览仍激活并重算，覆盖 FIX。属预览持久化/文档内容切换问题；需在 C2 处理（例如：文档无真实 mask 且有作者法线时，不让残留预览自动覆盖）。
+
+### 2.8 多 smoothing 层读取顺序（Blender 5.3 实测）
 
 - `轮子另一种2.fbx`（ByEdge[0]+ByPolygon[1]，无 N）：sharp=14,237 = ByEdge 硬边数；custom 开关无影响 → **Blender 读第一层 ByEdge，忽略第二层 ByPolygon**。
 - `1test2.fbx`（同层序）：sharp=102,888；同样读 ByEdge。

@@ -1,7 +1,13 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.9
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.10
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.10 变更（2026-12-16）】
+- **FBX 数组 zlib 压缩**（encoding=1；压不小则回退 raw；内置 `third_party/miniz`，MIT 许可）。Max/Blender 都压缩数组，我们之前全 raw，是文件 4–8 倍大的主因。日志新增 `Arrays: compressed=... raw=... raw_bytes=... stored_bytes=...`。
+- **UV 去重**：`UV` 只写唯一 UV，`UVIndex` 写真实索引（之前 UVIndex 是 0..N-1 恒等，UV 数组逐角 1:1；实测唯一 UV 只占 1–3%）。
+- 实测：`轮子另一种2` universal 1.66MB → **0.15MB**；UCtank universal 10.28MB → **1.49MB**、maxsg/locked 11.87MB → **2.22MB**；UCtank 往返仍 0 failures；UV 逐角完全一致；Blender 5.3 导入 sharp 数不变；validator PASS。
+- 语义不变（层内容/预设不变）；与 ImportFBX v1.9.5 / SmoothingGroup v3.15 配套。
 
 【v2.9 变更（2026-12-16）】
 - **共面软化（0.5°）**：由 SG mask 推导 ByEdge 时，若相邻面二面角 < 0.5°（三角化后的平面、平直面板），即使 mask=0 或不同组也写 soft；显式边（edge_state/折痕）仍优先；mask 本身不改。修复“平面切成三角面、不加平滑组时切割线全变锐边”。日志新增 `coplanar_softened_edges`。

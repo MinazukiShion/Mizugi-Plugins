@@ -80,3 +80,26 @@ u.indices.push_back((int32_t)u.indices.size());
 **建议顺序**：先做 P0 压缩 + P1 UV 去重（不改任何语义、不改变层内容，只改编码），再推进 D1 的全通道/外观优先（否则逐角法线 + 未压缩会让文件再翻倍）。两项完成后，再谈是否给 SG 预览加权重模式、按对象接管等语义改动。
 
 需要的话我现在就可以开 `fbx-roundtrip` 分支做这两项（带回归：1test2/5Cockpit2/UCtank roundtrip/轮子另一种2 → 大小、层、Blender 导入、validator）。
+
+---
+
+## 6. 已实现（2026-12-16，ExportFBXNative v2.10）
+
+按上述 P0（zlib 压缩）+ P1（UV 去重）实现（未改语义；内置 miniz，`third_party/miniz`）：
+
+| 文件 | 改前 | 改后 | 备注 |
+|---|---|---|---|
+| 轮子另一种2 universal | 1.66 MB | **0.15 MB** | 11×；maxsg 1.59→0.15；locked 2.11→0.41 |
+| UCtank universal | 10.28 MB | **1.49 MB** | 6.9×；数组 747 压缩 / 2 raw；raw 5.59→1.13MB |
+| UCtank maxsg/locked | 11.87 MB | **2.22 MB** | 5.3×；852 压缩 / 4 raw；raw 7.18→1.82MB |
+| 1test2（预期） | 25.07 MB | ~4–6 MB（zlib 估算 3.93；未重导出实测） | 待重导出确认 |
+
+验证：
+- 数组编码：新文件 `d`/`i` 全为 encoding=1；`fbx_channels`/validator/ufbx/Blender 均能读。
+- UV：`轮子另一种2` 3 个网格逐角 UV 对比**完全一致**（mismatch=0，maxdiff=0）；`UVIndex` 现在是真实去重索引。
+- Blender 5.3：universal sharp=121,504（与改前一致）/ 轮子 sharp=12,757；无 custom 属性；可编辑路径不变。
+- UCtank 往返：`failures=0`（74,713 顶点 / 297,041 角，locked max 8.56e-8）。
+- validator：新文件 PASS（仅原有非流形警告）。
+- 未做：1test2/5Cockpit2 实测重导出；`Edges`/层按 profile 精简；`Locked` 的 SG 预览干扰（见下）。
+
+**顺带确认的另一个问题**：`轮子另一种2` 的 Locked 往返 normals 不一致（13,088/50,672）不是导入/导出法线错误——**关掉 SmoothingGroup 插件后同一测试 0 failures**；原因是 SG 预览在原始 import（有 mask）时激活，宿主清空文档再导入 Locked（无 mask、作者法线）时预览仍处于激活状态并重算，覆盖了 FIX。属于 SG 预览持久化/文档内容切换问题（C2），与导出/导入编解码无关；待修。
