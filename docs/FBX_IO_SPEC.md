@@ -38,7 +38,7 @@
   - `FBX 通用 / Blender 可编辑`（ByEdge 第一、ByPolygon 第二）→ Max SG 开读到 **ByEdge 层**，组不是 mask；**不要给 Max SG 开用通用预设**。
   - 因此 **Max 与 Blender 对第一层的要求相反**：单一全通道文件无法同时让 Max SG 开拿到组、Blender 拿到可编辑锐边；**选项/预设必须显式选目标**，默认“通用/全通道”需重构（见下）。
 - **已验证（2026-12-16）**：Max SG off 导入→导出，`locked/universal/maxsg` 与 Max M1/M2 逐角法线 **max 0.0000°**；M3（`max_M3_custom.fbx`，Max 导出的自定义法线）导入 MQ → `author_normal_meshes=3`/`edge_state_derived=3`。obj3 面/顶点序被 Max 重排但法线逐角一致。详见 `docs/MAX_2023_FINDINGS.md` 4.3。
-- **待验证**：Max SG 开时法线外观（由组重算）逐角核对；Max 9/2023 差异；Edit Normals 手工改法线样本。
+- **已验证（2026-12-16）**：Max SG 开时按组重算法线（与作者法线最大差 ~34°）；SG 关逐角 0.0000°。即 Max 中“组/法线”互斥：外观优先→SG 关，组编辑→SG 开。详见 `MAX_2023_FINDINGS.md` 4.4。仍待：Max 9/2023 差异；Edit Normals 手工改法线样本。
 - Max 2023 位置：`D:\Autodesk\autodesk\3ds Max 2023`；桌面 `Change Graphics Mode - 3ds Max 2023.lnk` = `3dsmax.exe -h`；`3dsmax.exe -U MAXScript <script>` 可自动运行（已用）。
 
 ---

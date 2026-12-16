@@ -107,6 +107,23 @@ MaxScript：`FBXImporterSetParam "SmoothingGroups" false` → 导入 → `FBXExp
 - `Blender 可编辑` = ByEdge 第一 + ByPolygon 第二，无 Normals（旧通用行为）；Blender 关 custom 可编辑锐边。
 - 实测：通用/Max/锁定 Max 导入成功；通用与 MaxSG 的 Max SG 开 group 直方图与 mask **逐面一致**；Blender 可编辑单对象 sharp=4417、flat=0；轮子三预设往返 0 failures。
 
+## 4.4 Max SG 开时的法线外观（2026-12-16）
+
+MaxScript：同一文件分别以 `FBXImporterSetParam "SmoothingGroups" true/false` 导入，再以 SG off 导出（Max 计算后的法线），逐角对比：
+
+| 源 | SG开 vs SG关 法线差异 | 结论 |
+|---|---|---|
+| universal（Normals+ByPolygon+ByEdge） | obj119 max 32.67°（130 角 >1°）；obj1 max 0.53°；obj3 max 34.31°（12498 角 >1°） | **SG 开时 Max 用组重算法线**，不保留作者法线 |
+| maxsg（Normals+ByPolygon） | 同上 | 同上 |
+| locked（仅 Normals） | obj119 max 17.97°；obj1 24.88°；obj3 39.55°（17420 角 >1°） | SG 开时 Max 从法线反推组，再按组重算法线，外观改变 |
+| 所有 SG 关 vs 源 | **max 0.0000°** | SG 关精确保留作者法线 |
+
+- **结论**：Max 中“组”和“作者法线”互斥。
+  - 要**外观优先**（我们的默认目标）：Max 导入时 **关掉 Smoothing Groups** → 用 Normals，逐角 0°；
+  - 要**组可编辑**：Max 导入时 **打开 Smoothing Groups** → 组=mask，但法线由组重算（外观可能变化，最大 ~34°；锁定预设由法线反推组后再重算，变化更大）。
+  - 默认“通用/全通道”同时带 Normals+ByPolygon，两种都用；用户可在 Max 导入选项里按目的切换。导出选项里可只选其中一层（Max 平滑组/锁定外观）来固定行为。
+- 文件：`max_sgapp_*_{on,off}.fbx`、`sg_appearance.log`。
+
 ## 5. 待做
 
 1. **修导出器 Max 兼容**（P0；目前 Max 完全读不了我们的文件；Max 预设未验证 → 不能宣称 Max 往返）。
