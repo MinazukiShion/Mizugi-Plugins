@@ -1,5 +1,5 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.15
+// ExportFBXNative for Metasequoia v2.16
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
 // per-corner normals, all available UV channels, and edge indices.
@@ -26,6 +26,36 @@
 #include "MQWidget.h"
 #include "third_party/miniz/miniz.h"
 #include "MQ3DLib.h"
+
+// Official Metasequoia FBX importer ("FBX Import (ufbx) v1.0") bundles an old
+// ufbx whose DEFLATE decoder rejects some miniz-compressed arrays
+// ("Bad DEFLATE data"). Use the standard zlib compressor when available
+// (zlib1.dll shipped next to this plugin); fall back to miniz only if loading
+// zlib fails. zlib streams are what Blender/Max/old ufbx are tested against.
+typedef int (__cdecl *ZlibCompress2Fn)(unsigned char *, unsigned long *, const unsigned char *, unsigned long, int);
+typedef unsigned long (__cdecl *ZlibCompressBoundFn)(unsigned long);
+static HMODULE g_zlibModule = NULL;
+static ZlibCompress2Fn g_zlibCompress2 = NULL;
+static ZlibCompressBoundFn g_zlibCompressBound = NULL;
+static bool g_zlibTried = false;
+static void EnsureZlib(void) {
+    if (g_zlibTried) return;
+    g_zlibTried = true;
+    HMODULE h = LoadLibraryW(L"zlib1.dll");
+    if (!h) {
+        wchar_t appdata[MAX_PATH] = {0};
+        DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::wstring path = std::wstring(appdata) + L"\\tetraface\\Metasequoia4_x64\\Plugins\\Export\\zlib1.dll";
+            h = LoadLibraryW(path.c_str());
+        }
+    }
+    if (!h) return;
+    g_zlibCompress2 = (ZlibCompress2Fn)GetProcAddress(h, "compress2");
+    g_zlibCompressBound = (ZlibCompressBoundFn)GetProcAddress(h, "compressBound");
+    if (g_zlibCompress2 && g_zlibCompressBound) g_zlibModule = h;
+    else { FreeLibrary(h); g_zlibCompress2 = NULL; g_zlibCompressBound = NULL; }
+}
 
 static const uint64_t FBX_MAX_OFFSET = 0xFFFFFFFFull;
 static const double MQ_TO_FBX_UNIT_SCALE = 1.0; // Metasequoia coordinates are meters; FBX declares 100 cm per unit.
@@ -129,11 +159,26 @@ public:
             PHead(type); WU32(count); WU32(0); WU32(0);
             return;
         }
-        mz_ulong bound=(mz_ulong)mz_compressBound((mz_ulong)raw.size());
-        std::vector<unsigned char> comp((size_t)bound);
-        mz_ulong clen=bound;
-        int rc=mz_compress2(comp.data(),&clen,raw.data(),(mz_ulong)raw.size(),6);
-        if (rc==MZ_OK && clen>0 && clen<raw.size()){
+        EnsureZlib();
+        std::vector<unsigned char> comp;
+        size_t clen=0;
+        bool okComp=false;
+        if (g_zlibModule){
+            unsigned long bound=(unsigned long)g_zlibCompressBound((unsigned long)raw.size());
+            comp.resize((size_t)bound);
+            unsigned long zlen=bound;
+            if (g_zlibCompress2(comp.data(), &zlen, raw.data(), (unsigned long)raw.size(), 6)==0 && zlen>0 && zlen<raw.size()){
+                clen=(size_t)zlen; okComp=true; m_arrayZlib++;
+            }
+        }
+        if (!okComp){
+            mz_ulong bound=(mz_ulong)mz_compressBound((mz_ulong)raw.size());
+            comp.resize((size_t)bound);
+            mz_ulong zlen=bound;
+            int rc=mz_compress2(comp.data(),&zlen,raw.data(),(mz_ulong)raw.size(),6);
+            if (rc==MZ_OK && zlen>0 && zlen<raw.size()){ clen=(size_t)zlen; okComp=true; }
+        }
+        if (okComp){
             PHead(type); WU32(count); WU32(1); WU32((uint32_t)clen);
             m_buf.insert(m_buf.end(),comp.begin(),comp.begin()+(size_t)clen);
             m_arrayRawBytes+=raw.size(); m_arrayStoredBytes+=(size_t)clen; m_arrayCompressed++;
@@ -165,6 +210,7 @@ public:
     size_t ArrayRawBytes() const { return m_arrayRawBytes; }
     size_t ArrayStoredBytes() const { return m_arrayStoredBytes; }
     size_t ArrayCompressedCount() const { return m_arrayCompressed; }
+    size_t ZlibArrayCount() const { return m_arrayZlib; }
     size_t ArrayUncompressedCount() const { return m_arrayUncompressed; }
     void Abort() { if(m_fp){fclose(m_fp);m_fp=NULL;} m_buf.clear();m_nodes.clear();m_ok=false; }
     bool Flush() {
@@ -179,7 +225,7 @@ public:
 private:
     struct NodeState { uint32_t start,propStart,props,childStart; NodeState():start(0),propStart(0),props(0),childStart(0){} };
     FILE *m_fp; bool m_ok; std::vector<unsigned char> m_buf; std::vector<NodeState> m_nodes;
-    size_t m_arrayRawBytes=0,m_arrayStoredBytes=0,m_arrayCompressed=0,m_arrayUncompressed=0;
+    size_t m_arrayRawBytes=0,m_arrayStoredBytes=0,m_arrayCompressed=0,m_arrayUncompressed=0,m_arrayZlib=0;
     void PHead(unsigned char t) { if(m_nodes.empty()){m_ok=false;return;} WU8(t); ++m_nodes.back().props; }
     void WU8(uint8_t v){m_buf.push_back(v);}
     void WU32(uint32_t v){m_buf.push_back((uint8_t)v);m_buf.push_back((uint8_t)(v>>8));m_buf.push_back((uint8_t)(v>>16));m_buf.push_back((uint8_t)(v>>24));}
@@ -909,7 +955,7 @@ static const char *ExportFileTypeName(int index){
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.15 (Universal / MaxSG / Locked / Blender Editable)";}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.16 (Universal / MaxSG / Locked / Blender Editable)";}
     virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
     virtual const char *EnumFileExt(int i){return i==0?"fbx":NULL;}
     virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options;if(!ResolveExportOptions(index,options))return FALSE;return WriteFBX(filename,doc,options)?TRUE:FALSE;}
@@ -991,14 +1037,14 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.15");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.16");w.End();w.End(true);
     // Max 2023's FBX SDK rejects a FileId / CreationTime pair that it does
     // not consider consistent (importFile=false, 0 objects, no error). Use a
     // known-accepted pair (from Blender 5.3's FBX export, which Max imports);
     // the values are opaque metadata and have no effect on geometry/layers.
     unsigned char fid[16]={0x28,0xb3,0x2a,0xeb,0xb6,0x24,0xcc,0xc2,0xbf,0xc8,0xb0,0x2a,0xa9,0x2b,0xfc,0xf1};std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];strcpy(ct,"1970-01-01 10:00:00:000");
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.15");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.16");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -1084,10 +1130,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.15: SUCCESS");
+    log.Line(L"ExportFBXNative v2.16: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
-    log.Line(L"Arrays: compressed=%llu raw=%llu raw_bytes=%.2f MB stored_bytes=%.2f MB (FBX array zlib encoding=1)",(unsigned long long)w.ArrayCompressedCount(),(unsigned long long)w.ArrayUncompressedCount(),(double)w.ArrayRawBytes()/1048576.0,(double)w.ArrayStoredBytes()/1048576.0);
+    log.Line(L"Arrays: compressed=%llu raw=%llu raw_bytes=%.2f MB stored_bytes=%.2f MB (FBX array zlib encoding=1; zlib_arrays=%llu)",(unsigned long long)w.ArrayCompressedCount(),(unsigned long long)w.ArrayUncompressedCount(),(double)w.ArrayRawBytes()/1048576.0,(double)w.ArrayStoredBytes()/1048576.0,(unsigned long long)w.ZlibArrayCount());
     log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu coplanar_softened_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges,(unsigned long long)coplanarSoftenedTotal);
     log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; Normals=%d; layer_order=%s",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeNormals?1:0,options.edgeFirst?L"ByEdge-first":L"ByPolygon-first");
     log.Line(L"LayersWritten: byedge_meshes=%llu bypolygon_meshes=%llu normal_meshes=%llu fallback_normal_meshes=%llu",(unsigned long long)writtenByEdge,(unsigned long long)writtenByPolygon,(unsigned long long)writtenNormals,(unsigned long long)writtenFallbackNormals);

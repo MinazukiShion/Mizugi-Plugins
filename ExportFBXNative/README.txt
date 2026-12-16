@@ -3,6 +3,13 @@ ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.15
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
 
+【v2.16 变更（2026-12-16）— 官方导入器兼容：数组压缩改用 zlib（随附 zlib1.dll）】
+- 现象：我们导出的 FBX（Creator ExportFBXNative v2.15，如 1test4.fbx）用**官方**“FBX 导入”打开报 `'Bad DEFLATE data'`；用我们的 ImportFBX（ufbx 0.23.1）/Blender 可正常导入。
+- 根因：官方 ImportFBX 是 `FBX Import (ufbx) v1.0`（旧版 ufbx）；旧 ufbx 的 DEFLATE 解码器会拒绝部分 miniz 生成的 zlib 流（ufbx v0.21+ 才修复/libdeflate 兼容）。文件本身合法（Python zlib/新 ufbx/Blender 均可解压）。
+- 修复：导出器数组压缩优先使用**标准 zlib**（`compress2`，随附 `zlib1.dll` 放在插件同目录；加载失败才回退 miniz）；导出日志 `zlib_arrays=N`。
+- 验证：轮子三预设往返 DONE failures=0，`zlib_arrays=30/24`；1test3→1test4 的 zlib 重压版本 `D:\Mizuhoudit	mp\zltest4_zl.fbx` 可由新 ufbx/Blender 导入，请用**官方导入器**再试确认（本机自动化无法稳定选中官方入口）。
+- 备注：官方旧导入器仍不识别部分旧文件；遇到 `Bad DEFLATE data` 时也可改用我们的 “FBX Import (ufbx) v1.9.9” 入口（能正常导入 1test4：96 对象/94 mesh）。
+
 【v2.15 变更（2026-12-16）— Face 0/1 自动编码（flat 面）】
 - 对“只有 0/1 mask、且没有显式边覆盖”的对象，自动只写 **ByPolygon 0/1**（去掉冗余的 ByEdge）：Max 读 0=flat/1=组1；Blender 读 `sharp_face`（flat 面不再被编码成“所有边硬”）；MQ 原始 mask 仍是 0/1，可往返。
 - 多组/显式边对象不变；Blender 可编辑预设里这些对象从 ByEdge-first 变为 ByPolygon-first（flat 面零锐边）。
