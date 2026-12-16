@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.15
+//   SmoothingGroup for Metasequoia  v3.16
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -170,6 +170,11 @@ public:
 	bool m_InternalEdit = false;
 	bool m_PreviewDirty = false;
 	bool m_AutoAdoptChecked = false;
+	// True when the current preview was adopted automatically (not chosen by
+	// the user). Such a preview must not overwrite authored normals if the
+	// document content changes (e.g. importing a Locked/Max file into a doc
+	// where SG preview was already active); user-clicked preview modes clear it.
+	bool m_PreviewAutoAdopted = false;
 	bool m_PreviewAllObjects = false;
 	UINT m_PreviewObjectUID = 0;
 	DWORD m_PreviewModifiedTick = 0;
@@ -594,10 +599,10 @@ public:
 	BOOL OnAutoSel(MQWidgetBase *s, MQDocument doc) { SGLog("BTN autosel t=%u", GetTickCount()); m_Plugin->AutoGroup(doc, (float)m_AngleSpin->GetPosition(), true); return TRUE; }
 	BOOL OnColor(MQWidgetBase *s, MQDocument doc)   { SGLog("BTN color t=%u", GetTickCount()); m_Plugin->Colorize(doc, true);  return TRUE; }
 	BOOL OnUncolor(MQWidgetBase *s, MQDocument doc) { m_Plugin->Colorize(doc, false); return TRUE; }
-	BOOL OnNrmBuiltin(MQWidgetBase *s, MQDocument doc) { m_Plugin->m_PreviewMode = SG_NORMAL_BUILTIN; m_Plugin->CreasePreview(doc, SG_NORMAL_BUILTIN, m_Plugin->m_Angle); return TRUE; }
-	BOOL OnNrmSG(MQWidgetBase *s, MQDocument doc)      { m_Plugin->m_PreviewMode = SG_NORMAL_SG; m_Plugin->CreasePreview(doc, SG_NORMAL_SG, m_Plugin->m_Angle);      return TRUE; }
-	BOOL OnNrmBoth(MQWidgetBase *s, MQDocument doc)    { m_Plugin->m_PreviewMode = SG_NORMAL_BOTH; m_Plugin->CreasePreview(doc, SG_NORMAL_BOTH, m_Plugin->m_Angle);    return TRUE; }
-	BOOL OnNrmExplicit(MQWidgetBase *s, MQDocument doc){ m_Plugin->m_PreviewMode = SG_NORMAL_EXPLICIT; m_Plugin->CreasePreview(doc, SG_NORMAL_EXPLICIT, m_Plugin->m_Angle); return TRUE; }
+	BOOL OnNrmBuiltin(MQWidgetBase *s, MQDocument doc) { m_Plugin->m_PreviewMode = SG_NORMAL_BUILTIN; m_Plugin->m_PreviewAutoAdopted = false; m_Plugin->CreasePreview(doc, SG_NORMAL_BUILTIN, m_Plugin->m_Angle); return TRUE; }
+	BOOL OnNrmSG(MQWidgetBase *s, MQDocument doc)      { m_Plugin->m_PreviewMode = SG_NORMAL_SG; m_Plugin->m_PreviewAutoAdopted = false; m_Plugin->CreasePreview(doc, SG_NORMAL_SG, m_Plugin->m_Angle);      return TRUE; }
+	BOOL OnNrmBoth(MQWidgetBase *s, MQDocument doc)    { m_Plugin->m_PreviewMode = SG_NORMAL_BOTH; m_Plugin->m_PreviewAutoAdopted = false; m_Plugin->CreasePreview(doc, SG_NORMAL_BOTH, m_Plugin->m_Angle);    return TRUE; }
+	BOOL OnNrmExplicit(MQWidgetBase *s, MQDocument doc){ m_Plugin->m_PreviewMode = SG_NORMAL_EXPLICIT; m_Plugin->m_PreviewAutoAdopted = false; m_Plugin->CreasePreview(doc, SG_NORMAL_EXPLICIT, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnExport(MQWidgetBase *s, MQDocument doc)     { m_Plugin->ExportOBJ(doc, m_ExportMode->GetCurrentIndex(), m_Plugin->m_Angle); return TRUE; }
 	BOOL OnSharpSel(MQWidgetBase *s, MQDocument doc)   { m_Plugin->SelectSharpEdges(doc, false, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnCreaseSet(MQWidgetBase *s, MQDocument doc)  { m_Plugin->SetCreaseSelected(doc, true); return TRUE; }
@@ -631,7 +636,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.15";
+	return "Smoothing Group v3.16";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -795,9 +800,23 @@ void SmoothingGroupPlugin::MarkPreviewDirty(MQDocument doc, bool wholeScene)
 	// the first redraw after this edit always refreshes the preview.
 }
 
+static bool DocumentHasSGMasks(MQDocument doc);
+static bool DocumentHasAuthorNormals(MQDocument doc);
+
 void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 {
 	if (doc == NULL || !m_PreviewDirty || m_InternalEdit) return;
+	// An auto-adopted preview belongs to the document content it was adopted
+	// for. If the current content carries authored normals (e.g. a Locked /
+	// Max-default file imported into a document where SG preview was already
+	// active), do not overwrite them; the user can still press a preview mode.
+	if (m_PreviewAutoAdopted && (DocumentHasAuthorNormals(doc) || !DocumentHasSGMasks(doc))){
+		m_PreviewDirty = false;
+		m_PreviewAllObjects = false;
+		m_PreviewObjectUID = 0;
+		SGLog("auto preview skipped: current document has no SG masks or has authored normals");
+		return;
+	}
 
 	std::vector<char> onlyObjs;
 	const std::vector<char> *filter = NULL;
@@ -1423,6 +1442,13 @@ bool SmoothingGroupPlugin::RestorePreviewNormals(MQDocument doc, bool clearAllWh
 
 void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs, bool redraw)
 {
+	// Auto-adopted preview must never overwrite authored normals of a new
+	// document content (e.g. Locked/Max file imported while preview active).
+	// Explicit user preview choices clear m_PreviewAutoAdopted.
+	if (m_PreviewAutoAdopted && (DocumentHasAuthorNormals(doc) || !DocumentHasSGMasks(doc))){
+		SGLog("auto preview skipped (CreasePreview): no SG masks or authored normals in current document");
+		return;
+	}
 	DWORD t0 = GetTickCount();
 	bool previousInternalEdit = m_InternalEdit;
 	m_InternalEdit = true;
@@ -2030,6 +2056,7 @@ void SmoothingGroupPlugin::AutoTestHook(MQDocument doc)
 			CreasePreview(doc, SG_NORMAL_BUILTIN, m_Angle, nullptr, false);
 			SGLog("AUTOTEST userflow native cleared");
 			m_PreviewMode = SG_NORMAL_SG;
+			m_PreviewAutoAdopted = false;
 			m_PreviewDirty = true;
 			m_PreviewAllObjects = true;
 			m_PreviewObjectUID = 0;
@@ -2121,6 +2148,7 @@ void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int 
 				SGLog("auto-adopt skipped: SG masks present but fixed normals are authored (imported)");
 			}else if (!DocumentHasFixedNormals(doc) || FixedNormalsMatchPreview(doc, SG_NORMAL_SG, m_Angle)){
 				m_PreviewMode = SG_NORMAL_SG;
+				m_PreviewAutoAdopted = true;
 				m_PreviewDirty = true;
 				m_PreviewAllObjects = true;
 				m_PreviewObjectUID = 0;
@@ -2375,6 +2403,7 @@ void SmoothingGroupPlugin::OnNewDocument(MQDocument doc, const char *filename, N
 	m_KnownObjectUIDs.clear();
 	m_PreviewMode = -1;          // a new document always starts with native normals
 	m_AutoAdoptChecked = false;
+	m_PreviewAutoAdopted = false;
 	m_PreviewSnapshot.clear();
 	m_UserDataID = -1;
 	m_UserDataDoc = NULL;
@@ -2455,6 +2484,7 @@ void SmoothingGroupPlugin::OnEndDocument(MQDocument doc)
 	m_PreviewObjectUID = 0;
 	m_KnownObjectUIDs.clear();
 	m_PreviewMode = -1;
+	m_PreviewAutoAdopted = false;
 	m_PreviewSnapshot.clear();
 }
 

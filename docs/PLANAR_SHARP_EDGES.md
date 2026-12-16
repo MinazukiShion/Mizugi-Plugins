@@ -74,5 +74,5 @@ Max 的“无平滑组”是**面级 flat**；Blender 的 flat 是 `sharp_face`�
 
 尚未做 / 注意：
 - **弯曲的 flat 面**（非共面）仍会被编码为全锐边；这是 B 项（ByPolygon 0/1 Face 层）的范畴，待 profile 设计；平面切割线已解决。
-- **顺带发现（与共面无关、改前改后一致）**：`轮子另一种2` 的 **Locked** 往返出现 normals 不一致（13,088 / 50,672 角，max 误差 0.706）；universal/maxsg 往返 0 failures。待单独排查（`plane_rt_audit.txt` 中 `NORMAL_FAIL`，obj3 的 reimport 实际值像 face/auto 法线，而文件内 Normals 是平滑值；疑在导入 FIX 或快照时序）。
+- **顺带发现的 Locked 往返问题已定位并修复（SG v3.16）**：`轮子另一种2` Locked 往返 normals 不一致（13,088/50,672）**不是导入/导出法线错误**——关掉 SmoothingGroup 插件后 0 failures；原因是原始 import（有 mask）自动接管预览后，宿主清空文档再导入 Locked（无 mask、作者法线）时残留预览仍重算并覆盖 FIX。v3.16 加了“自动接管的预览在当前文档无真实 mask 或有作者法线时跳过”的守卫；现在三预设往返 **全部 0 failures**（locked max 误差 1.33e-7），且 `阿松大/轮子6/UCtankSmooth/轮子另一种2` 的自动接管行为不变。
 - 阈值 0.5°；若希望容忍轻微不共面的三角化平面，可改 `COPLANAR_SOFT_COS`（导入/导出两处）。

@@ -94,6 +94,7 @@ struct FBXImportContext {
 	std::string fbxDir;
 	int edgeStateUid = -1;
 	int authorNormalsUid = -1;
+	int authorMarkerStored = 0;
 	int sgMaskUid = -1;
 	int privateMetaUid = -1;
 	int primaryNameUid = -1;
@@ -732,19 +733,25 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 		for (const FBXPendingNormal &pn : pendingNormals)
 			obj->SetFaceVertexNormal(pn.face, pn.corner, MQOBJECT_NORMAL_FIX, pn.normal);
 		obj->UpdateNormal(); // notify MQ after fixed split normals are restored
-		if (!pendingNormals.empty() && ctx.authorNormalsUid > 0){
-			// Tell SmoothingGroup that these fixed normals are authored data, so
-			// its auto-adopt does not silently replace them with SG preview.
-			obj->AllocUserData(ctx.authorNormalsUid);
-			char enabled = 1;
-			obj->SetUserData(ctx.authorNormalsUid, &enabled);
-			ctx.authorNormalMeshCount++;
-		}
 		ctx.meshCount++;
 	}
 
 	ctx.doc->AddObject(obj);
 	obj = ctx.doc->GetObject(ctx.doc->GetObjectCount() - 1);
+	// Tell SmoothingGroup that these fixed normals are authored data, so its
+	// auto-adopt/preview does not silently replace them with SG preview. Set
+	// this after AddObject: object userdata set on a not-yet-attached MQObject
+	// can be lost when the object is inserted (notably when re-importing into
+	// a document whose objects were just cleared).
+	if (obj != NULL && !pendingNormals.empty() && ctx.authorNormalsUid > 0){
+		obj->AllocUserData(ctx.authorNormalsUid);
+		char enabled = 1;
+		obj->SetUserData(ctx.authorNormalsUid, &enabled);
+		char readback = 0;
+		bool storedOK = obj->GetUserData(ctx.authorNormalsUid, &readback) && readback != 0;
+		if (storedOK) ctx.authorMarkerStored++;
+		ctx.authorNormalMeshCount++;
+	}
 	if (mesh){
 		for (size_t ui = 0; ui < uvSets.size(); ui++){
 			if (uvSets[ui].channel == 0 || !ctx.nativeMultiUV) continue;
@@ -824,12 +831,12 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 		for (size_t ni = 0; ni < scene->root_node->children.count; ni++)
 			ImportNode(ctx, scene->root_node->children.data[ni], 0);
 	}
-	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d edge_state_explicit=%d edge_state_derived=%d author_normal_meshes=%d",
+	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d edge_state_explicit=%d edge_state_derived=%d author_normal_meshes=%d author_marker_stored=%d",
 	       ctx.nodeCount, ctx.meshCount, doc->GetObjectCount(), (int)ctx.materials.size(),
 	       ctx.uvChannelCount, ctx.textureCount, ctx.sgIslandCount, ctx.sgFaceCount,
 	       ctx.rawMaskHitCount, ctx.rawMaskMissCount,
 	       ctx.edgeStateExplicitCount, ctx.edgeStateDerivedCount,
-	       ctx.authorNormalMeshCount);
+	       ctx.authorNormalMeshCount, ctx.authorMarkerStored);
 	ufbx_free_scene(scene);
 	return ctx.meshCount > 0 ? TRUE : FALSE;
 }

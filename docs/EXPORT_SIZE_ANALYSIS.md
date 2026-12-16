@@ -102,4 +102,4 @@ u.indices.push_back((int32_t)u.indices.size());
 - validator：新文件 PASS（仅原有非流形警告）。
 - 未做：1test2/5Cockpit2 实测重导出；`Edges`/层按 profile 精简；`Locked` 的 SG 预览干扰（见下）。
 
-**顺带确认的另一个问题**：`轮子另一种2` 的 Locked 往返 normals 不一致（13,088/50,672）不是导入/导出法线错误——**关掉 SmoothingGroup 插件后同一测试 0 failures**；原因是 SG 预览在原始 import（有 mask）时激活，宿主清空文档再导入 Locked（无 mask、作者法线）时预览仍处于激活状态并重算，覆盖了 FIX。属于 SG 预览持久化/文档内容切换问题（C2），与导出/导入编解码无关；待修。
+**顺带确认的另一个问题（已由 SG v3.16 修复）**：`轮子另一种2` 的 Locked 往返 normals 不一致（13,088/50,672）不是导入/导出法线错误——**关掉 SmoothingGroup 插件后同一测试 0 failures**；原因是 SG 预览在原始 import（有 mask）时激活，宿主清空文档再导入 Locked（无 mask、作者法线）时预览仍处于激活状态并重算，覆盖了 FIX。SG v3.16 加守卫：自动接管的预览在当前文档无真实 mask 或有作者法线时跳过；现在三预设往返全部 **0 failures**（locked max 1.33e-7），行为矩阵不变。

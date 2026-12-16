@@ -95,9 +95,12 @@
 - 结果：UCtank universal 10.28→1.49MB、maxsg/locked 11.87→2.22MB；轮子另一种2 universal 1.66→0.15MB；UCtank 往返 0 failures；UV 逐角一致；validator/Blender 正常；1test2 预期 25→约 4–6MB（待重导出实测）。
 - 未做：按 profile 精简 Edges/层；JSON 细节见 `docs/EXPORT_SIZE_ANALYSIS.md`。
 
-### 2.7 SG 预览干扰（待 C2）
+### 2.7 SG 预览干扰（已在 SG v3.16 修复）
 
-- `轮子另一种2` Locked 往返 normals 13,088/50,672 不一致，**关 SG 插件后 0 failures**：原始 import（有 mask）激活 SG 预览；宿主清空文档再导入 Locked（无 mask、作者法线）时预览仍激活并重算，覆盖 FIX。属预览持久化/文档内容切换问题；需在 C2 处理（例如：文档无真实 mask 且有作者法线时，不让残留预览自动覆盖）。
+- 现象：`轮子另一种2` Locked 往返 normals 13,088/50,672 不一致；关 SG 插件后 0 failures。原始 import（有 mask）自动接管预览；宿主清空文档再导入 Locked（无 mask、作者法线）时残留预览仍重算并覆盖 FIX。
+- 修复（v3.16）：`m_PreviewAutoAdopted` 标记自动接管；当前文档 **没有真实 SG mask** 或 **带作者法线** 时，自动预览跳过（用户手动点平滑组/组合/显式仍强制应用）。`FlushPreview` 与 `CreasePreview` 两处统一守卫。
+- 验证：`轮子另一种2` 三预设往返全部 **0 failures**（locked max 误差 1.33e-7）；`阿松大` 自动接管、`轮子6` 跳过、`UCtankSmooth` 保留作者法线、`轮子另一种2` 自动接管 行为不变。
+- 备注：`author_normals` 在“同一文档清空后重导”场景仍未能被 SG 读到（`extras` 记录），因此守卫同时用“无真实 mask”兜底；直接在空文档打开作者法线文件时 marker 正常（`UCtankSmooth` 日志）。后续可查 `ClearDocument` 后对象 userdata 的生命周期。
 
 ### 2.8 多 smoothing 层读取顺序（Blender 5.3 实测）
 
