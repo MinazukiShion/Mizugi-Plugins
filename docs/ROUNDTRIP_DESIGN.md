@@ -127,7 +127,9 @@
 - 修复后 Max 2023 三个预设全部导入成功（3 对象，3152/480/9792 面）。
 - **层序差异**：Max 只取第一个 Smoothing 层——`Max 平滑组`（ByPolygon）组逐面一致；`锁定外观`（Normals）SG 开时 Max 反推组；`通用`（ByEdge 第一）在 Max SG 开时拿不到 mask。Blender 要 ByEdge 第一才能编辑锐边。**单一全通道文件不能同时满足两端**；默认预设/选项需按目标选择层序（给 Max 用 MaxSG 或 ByPolygon 第一；给 Blender 用 ByEdge 第一）。
 - **v2.12 预设重构**：`通用/全通道（默认）` = Normals + **ByPolygon 第一** + ByEdge 第二；`Max 平滑组` = Normals + ByPolygon；`锁定外观` = Normals；`Blender 可编辑` = **ByEdge 第一** + ByPolygon、无 Normals。Max 实测：通用/Max 的 SG 开组 = mask 逐面一致；Blender 可编辑单对象 sharp=4417；轮子三预设往返 0 failures；validator PASS。
-- 仍待：M3、法线逐角核对、导出选项对话框（目标/通道/层序/回退/压缩等）与来源持久化。
+- **v2.13/v1.9.8 选项对话框**：导出（目标+Normals/ByEdge/ByPolygon/层序）与导入（作者法线/推断锐边/ByEdge 显式/回退）均已实现，INI 预填，`FBX_OPTIONS_SILENT=1` 自动化。
+- **法线往返/M3**：Max SG off 导入→导出，`locked/universal/maxsg` 及 Max M1/M2 逐角法线 **max 0.0000°**；`max_M3_custom.fbx` 导入 MQ → `author_normal_meshes=3`、`edge_state_derived=3`。obj3 面/顶点序被 Max 重排但法线逐角一致。
+- 仍待：Max SG 开时法线外观核对、多套命名预设/单 FBX 类型、来源持久化、flat 面/权重/按对象 auto-adopt。
 
 ### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 

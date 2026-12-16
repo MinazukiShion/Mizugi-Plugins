@@ -80,7 +80,24 @@ Max FBX 导入日志：`C:\Users\LENOVO\Documents\3dsmax\FBX\3dsMax2023_X64\Logs
 - Blender 可编辑要 ByEdge 第一 → 用 `FBX 通用 / Blender 可编辑`。
 - 因此默认“通用/全通道”不能同时让 Max SG 开拿到组；后续**选项/预设必须显式选目标**（或允许层序/按目标切层）：`通用/全通道` 需重新定义（建议外观优先时以 Normals 为准、并明确 Max 侧用 MaxSG 或把 ByPolygon 放第一）。
 - `FBX Max 平滑组` 已验证可给 Max（组逐面一致）；`FBX 锁定外观` 可给 Max（Normals；SG 关保外观、SG 开由 Max 反推组）。
-- 仍待：M3（Max 自定义法线）、Max 导入后法线/外观逐角核对、Max 实机导出再导入闭环、选项/全通道 profile 重构。
+- 仍待：Max 导入后法线/外观逐角核对（已做，见 4.3）、Max SG 开时法线外观核对、选项/全通道 profile 重构（导出/导入选项已做，见 v2.13/v1.9.8）。
+
+## 4.3 法线往返与 M3（2026-12-16）
+
+MaxScript：`FBXImporterSetParam "SmoothingGroups" false` → 导入 → `FBXExporterSetParam "SmoothingGroups" false` → 导出；逐角法线对比（源 vs Max 往返后，FBX 文件级）：
+
+| 源 → Max → 导出 | 对象/面 | 法线角误差 | 说明 |
+|---|---|---|---|
+| `plane_rt_locked`（Only Normals） | 3/13424 | **max 0.0000°，>1° 0** | obj119/obj1 面序/顶点序一致；obj3 面序/顶点序被 Max 重排（法线仍逐角 0°） |
+| `plane_rt_universal`（Normals+ByPolygon+ByEdge） | 3/13424 | **max 0.0000°，>1° 0** | 同上 |
+| `plane_rt_maxsg`（Normals+ByPolygon） | 3/13424 | **max 0.0000°，>1° 0** | 同上 |
+| Max M1（SG off 导入/导出） | 1/96 | max 0.0000° | Max 自身自定义法线保持 |
+| Max M2（SG off） | 1/96 | max 0.0000° | 同上 |
+
+- **M3**：`audit/max_ref/max_M3_custom.fbx`（= Max 导入我们的 `locked` 后以 SG off 导出的自定义法线文件，N-only、3 对象）。导入回 MQ：`author_normal_meshes=3 author_marker_stored=3, raw_mask_hits=0/misses=3, sg_faces=0, edge_state_derived=3, mask_fallback_meshes=0` → 作者法线作为 FIX 读入、推断边为 derived。
+- 结论：Max 在 SG off 下**逐角精确保留自定义法线（0°）**；我们导出的 Normals 被 Max 接受并原样往返；M3 可被我们的导入器正确读为作者法线（3 网格）。
+- 注：M3 由“导入自定义法线→Max 导出”生成（未用 Edit Normals 手工改法线）；若需 Max 原生手工改法线样本可后续补。
+- 文件：`max_rt_locked/universal/maxsg.fbx`、`max_rt_max_M1/M2.fbx`、`max_M3_custom.fbx`、`normal_roundtrip.log`。
 
 ## 4.2 v2.12 预设重构（按第一层语义）
 
