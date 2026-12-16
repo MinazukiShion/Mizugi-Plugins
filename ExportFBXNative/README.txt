@@ -1,7 +1,17 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.11
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.12
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.12 变更（2026-12-16）— 预设按“第一层”语义重构】
+- 四个导出条目（`EnumFileType`）：
+  1. **FBX 通用 / 全通道（外观优先，默认）**：Normals + **ByPolygon 第一** + ByEdge 第二 + Edges。Max SG 开→组（逐面 mask 一致）；Max SG 关→Normals；Blender Custom on→Normals；Blender 关→ByPolygon 0/非0（无锐边编辑）。**不要给 Max SG 开用旧版“通用（ByEdge 第一）”**。
+  2. **FBX Max 平滑组**：Normals + **ByPolygon 第一**（无 ByEdge/Edges）。Max SG 开→组；SG 关→Normals（不再是无 Normals 的回退）。
+  3. **FBX 锁定外观**：仅 Normals。
+  4. **FBX Blender 可编辑**：**ByEdge 第一** + ByPolygon 第二、无 Normals（旧的“通用/Blender 可编辑”行为）。Blender 关 Custom Normals 时可编辑锐边；Max SG 开读到 ByEdge、拿不到组，**勿用于 Max**。
+- 原因：实测 **Max 2023 只按第一个 Smoothing 层取组**，Blender 也读第一层但需要 ByEdge 第一才能编辑锐边——二者相反；因此默认全通道改为 **ByPolygon 第一 + Normals**（外观优先），锐边编辑单独用 Blender 可编辑。
+- 实测（Max 2023.3）：通用/Max/锁定导入成功，Max SG 开组 = mask 逐面一致（obj119 0x2695/1x263/2x99/4x64/8x31 等）；Blender：通用 custom normals 生效；Blender 可编辑单对象 sharp=4417（ByEdge 第一）。
+- 轮子三预设往返仍 DONE failures=0；validator PASS；v2.11 的 Max 兼容修复（footer / Smoothing Version 102 / FileId+CreationTime 配对）保留。
 
 【v2.11 变更（2026-12-16）— 真实 3ds Max 2023 兼容】
 - 修复 Max 2023 导入时**静默失败/崩溃**（importFile 返回 false、0 对象、无错误提示）的三个根因（由 FBX 二进制对照定位）：

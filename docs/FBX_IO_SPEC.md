@@ -98,18 +98,22 @@
 
 ## 4. 导出预设（= 参数默认值）
 
-| 预设 | Normals | ByEdge | ByPolygon | Edges | 目标端怎么用 | 适用 |
+| 预设 | Normals | ByEdge | ByPolygon | 层序 | 目标端怎么用 | 适用 |
 |---|---|---|---|---|---|---|
-| **通用 / 全通道（默认）** | 有（作者优先，缺省派生） | 有（第一层） | 有（第二层） | 有 | Max SG 开→组、关→法线；Blender Custom 开→法线、关→锐边 | 跨端/往返默认 |
-| Max | 有 | 可选（默认关） | 有 | 有（若 ByEdge） | Max SG 开→组；无组回退→Normals；关→法线 | 只回 Max |
-| Blender | 有 | 有（第一层） | 可选（默认关） | 有 | Custom 开→法线；关→锐边 | 只回 Blender |
-| 可编辑 | 无 | 有 | 有 | 有 | 直接改锐边/组；Max 按组、Blender 按锐边 | 继续编辑 |
-| 锁定外观 | 有 | 无 | 无 | 无 | 只看外观 | 资产锁定 |
+| **通用 / 全通道（外观优先，默认）** | 有（作者优先，缺省派生） | 有（第二层） | 有（第一层） | **ByPolygon 第一** | Max SG 开→组、关→法线；Blender Custom 开→法线、关→ByPolygon 0/非0（无锐边编辑） | 跨端外观 / Max |
+| Max 平滑组 | 有 | 无 | 有（第一层） | ByPolygon 第一 | Max SG 开→组；SG 关→法线 | 只回 Max |
+| Blender 可编辑 | 无 | 有（第一层） | 有（第二层） | **ByEdge 第一** | Blender 关 Custom→可编辑锐边 | 只回 Blender（编辑） |
+| 锁定外观 | 有 | 无 | 无 | — | 只看外观 | 资产锁定 |
 | 自定义 | 用户 | 用户 | 用户 | 用户 | 任意组合 | 高级/保存 |
 
-**全通道（默认）目标端结果**
+**为什么不是“一个全通道文件通吃”**
+- 实测 Max 2023 **只按第一个 Smoothing 层取组**：ByEdge 第一时 Max SG 开读到 ByEdge，拿不到 mask；ByPolygon 第一时 Max 才得到 mask 组。
+- Blender 也读第一层，但 ByEdge 第一才能得到可编辑锐边；ByPolygon 第一只能得到 0/非0 的面平滑。
+- 因此默认全通道取 **ByPolygon 第一 + Normals**（外观优先、Max 可拿组）；要编辑锐边用 **Blender 可编辑**（ByEdge 第一）。
+
+**通用（默认）目标端结果**
 - Max：SG 开 → 用 ByPolygon 组（无组时从法线反推）；SG 关 → 用 Normals。**无法同时保留两者**。
-- Blender：Custom Normals 开 → 用 Normals；关 → 用第一层 ByEdge 得到锐边（ByPolygon 第二层给 Max/其他工具；Blender 不读组号）。
+- Blender：Custom Normals 开 → 用 Normals；关 → 第一层 ByPolygon 只当 0/非0，**得不到锐边**（要锐边用 Blender 可编辑）。
 - MQ：组/边为插件数据；法线为作者/派生；预览不静默覆盖作者法线。
 
 ### 4.1 导出参数（默认值 / 可选项）
@@ -199,7 +203,7 @@
 - 默认预设确定：**通用/全通道（外观优先）**。
 - 本规格文档。
 
-**2026-12-16 更新**：Max 2023 导入兼容已修复（v2.11）；三个预设均可导入。新发现 **Max/Blender 第一层要求相反**（Max 要 ByPolygon 第一才能拿组；Blender 要 ByEdge 第一才能编辑锐边），因此“通用/全通道”的层序必须按目标/选项决定，不能再假设一个文件通吃；默认预设需据此重构（外观优先时 Normals 为准；给 Max 用 MaxSG 或 ByPolygon 第一；给 Blender 用 ByEdge 第一）。
+**2026-12-16 更新**：Max 2023 导入兼容已修复（v2.11）；v2.12 已按“Max 只读第一层”重构预设：默认 **通用/全通道 = Normals + ByPolygon 第一 + ByEdge 第二**（Max 拿组、Blender 用 Normals 保外观）；**Blender 可编辑 = ByEdge 第一 + ByPolygon 第二（无 Normals）** 单独负责锐边编辑。Max/MaxSG/锁定在 Max 2023 实测导入，Max SG 开组 = mask 逐面一致。
 
 待做（顺序）
 1. **修导出器 Max 兼容**（P0；见 `docs/MAX_2023_FINDINGS.md`；拿错误文本 → 定位 → 修 → Max 实机导入 0→1）；生成 M3；实测我们的文件在 Max SG 开/关。

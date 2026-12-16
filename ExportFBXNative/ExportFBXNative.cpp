@@ -1,5 +1,5 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.11
+// ExportFBXNative for Metasequoia v2.12
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
 // per-corner normals, all available UV channels, and edge indices.
@@ -323,19 +323,29 @@ struct UVSetData {
     std::map<std::pair<double,double>,int32_t> uvLookup;
     UVSetData():id(0),valid(true),privateUV(false),privateUid(-1),maxCorners(0){}
 };
-enum class FBXPreset { Universal = 0, MaxSG = 1, LockedAppearance = 2 };
+enum class FBXPreset { Universal = 0, MaxSG = 1, LockedAppearance = 2, BlenderEditable = 3 };
 struct FBXExportOptions {
     FBXPreset preset;
     bool writeByEdge;
     bool writeByPolygon;
-    bool writeCustomNormals;
+    bool writeNormals;
+    bool edgeFirst;      // layer order: true = ByEdge first (Blender editable), false = ByPolygon first (Max SG)
 };
 static FBXExportOptions MakeFBXOptions(int index) {
     FBXExportOptions o = {};
-    o.preset = index == 1 ? FBXPreset::MaxSG : (index == 2 ? FBXPreset::LockedAppearance : FBXPreset::Universal);
-    o.writeByEdge = o.preset == FBXPreset::Universal;
-    o.writeByPolygon = o.preset != FBXPreset::LockedAppearance;
-    o.writeCustomNormals = o.preset == FBXPreset::LockedAppearance;
+    o.preset = index == 1 ? FBXPreset::MaxSG : (index == 2 ? FBXPreset::LockedAppearance : (index == 3 ? FBXPreset::BlenderEditable : FBXPreset::Universal));
+    // Universal / full-channel (appearance-first): Normals + ByPolygon FIRST
+    // + ByEdge second. Max 2023 only reads the first smoothing layer, so
+    // ByPolygon must be first for Max SG-on; Blender Custom Normals on uses
+    // Normals (appearance), while ByEdge second is not editable in Blender.
+    // MaxSG: Normals + ByPolygon (Max SG on = groups, off = normals).
+    // Locked: Normals only.
+    // BlenderEditable: ByEdge FIRST + ByPolygon second, no normals (sharp
+    // edges editable in Blender; not intended for Max SG-on).
+    o.writeByEdge = (o.preset == FBXPreset::Universal || o.preset == FBXPreset::BlenderEditable);
+    o.writeByPolygon = (o.preset != FBXPreset::LockedAppearance);
+    o.writeNormals = (o.preset != FBXPreset::BlenderEditable);
+    o.edgeFirst = (o.preset == FBXPreset::BlenderEditable);
     return o;
 }
 
@@ -669,13 +679,11 @@ static void WriteGeometry(FbxWriter &w,const MeshData &m,const FBXExportOptions 
     const bool hasSmoothingData=m.smoothingMode!=0;
     const bool locked=options.preset==FBXPreset::LockedAppearance;
     const bool maxSG=options.preset==FBXPreset::MaxSG;
-    bool writeByEdge=!locked&&!maxSG&&hasSmoothingData;
-    bool writeByPolygon=!locked&&hasSG;
-    if(!options.writeByEdge) writeByEdge=false;
-    if(!options.writeByPolygon) writeByPolygon=false;
-    bool writeNormals=locked||(!writeByEdge&&!writeByPolygon);
+    bool writeByEdge=options.writeByEdge && hasSmoothingData;
+    bool writeByPolygon=options.writeByPolygon && hasSG;
+    bool writeNormals=options.writeNormals;
 
-    const bool edgeFirst=!maxSG;
+    const bool edgeFirst=options.edgeFirst;
     const int edgeIndex=(writeByEdge && writeByPolygon && !edgeFirst)?1:0;
     const int polygonIndex=(writeByEdge && writeByPolygon && edgeFirst)?1:0;
 
@@ -739,9 +747,9 @@ static void WriteMaterial(FbxWriter &w,const MaterialData &md){
 }
 
 static const char *ExportFileTypeName(int index){
-    static std::string names[3];
-    static const wchar_t *labels[3]={L"FBX 通用 / Blender 可编辑",L"FBX Max 平滑组",L"FBX 锁定外观"};
-    if(index<0||index>=3)return NULL;
+    static std::string names[4];
+    static const wchar_t *labels[4]={L"FBX 通用 / 全通道（外观优先）",L"FBX Max 平滑组",L"FBX 锁定外观",L"FBX Blender 可编辑"};
+    if(index<0||index>=4)return NULL;
     if(names[index].empty()){
         int length=WideCharToMultiByte(CP_ACP,0,labels[index],-1,NULL,0,NULL,NULL);
         if(length<=1)return "FBX";
@@ -755,9 +763,9 @@ static const char *ExportFileTypeName(int index){
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.11 (Universal / MaxSG / Locked Appearance)";}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.12 (Universal / MaxSG / Locked / Blender Editable)";}
     virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
-    virtual const char *EnumFileExt(int i){return i>=0&&i<3?"fbx":NULL;}
+    virtual const char *EnumFileExt(int i){return i>=0&&i<4?"fbx":NULL;}
     virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options=MakeFBXOptions(index);return WriteFBX(filename,doc,options)?TRUE:FALSE;}
 private:
     bool WriteFBX(const wchar_t *path,MQDocument doc,const FBXExportOptions &options);
@@ -837,14 +845,14 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.11");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.12");w.End();w.End(true);
     // Max 2023's FBX SDK rejects a FileId / CreationTime pair that it does
     // not consider consistent (importFile=false, 0 objects, no error). Use a
     // known-accepted pair (from Blender 5.3's FBX export, which Max imports);
     // the values are opaque metadata and have no effect on geometry/layers.
     unsigned char fid[16]={0x28,0xb3,0x2a,0xeb,0xb6,0x24,0xcc,0xc2,0xbf,0xc8,0xb0,0x2a,0xa9,0x2b,0xfc,0xf1};std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];strcpy(ct,"1970-01-01 10:00:00:000");
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.11");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.12");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -913,11 +921,11 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
         const bool hasSmoothingData=objects[i].smoothingMode!=0;
         const bool locked=options.preset==FBXPreset::LockedAppearance;
         const bool maxSG=options.preset==FBXPreset::MaxSG;
-        bool wbE=!locked&&!maxSG&&hasSmoothingData; if(!options.writeByEdge)wbE=false;
-        bool wbP=!locked&&hasSG; if(!options.writeByPolygon)wbP=false;
-        bool wN=locked||(!wbE&&!wbP);
+        bool wbE=options.writeByEdge && hasSmoothingData;
+        bool wbP=options.writeByPolygon && hasSG;
+        bool wN=options.writeNormals;
         if(wbE)writtenByEdge++; if(wbP)writtenByPolygon++;
-        if(wN){writtenNormals++; if(!locked)writtenFallbackNormals++;}
+        if(wN){writtenNormals++; if(maxSG && !hasSG)writtenFallbackNormals++;}
         if(hasSG){
             bool any=false; for(size_t j=0;j<objects[i].faceMasks.size();j++)if(objects[i].faceMasks[j]){any=true;break;}
             if(!any){zeroMaskMeshes++;zeroMaskFaces+=objects[i].faceMasks.size();}
@@ -925,14 +933,14 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.11: SUCCESS");
+    log.Line(L"ExportFBXNative v2.12: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
     log.Line(L"Arrays: compressed=%llu raw=%llu raw_bytes=%.2f MB stored_bytes=%.2f MB (FBX array zlib encoding=1)",(unsigned long long)w.ArrayCompressedCount(),(unsigned long long)w.ArrayUncompressedCount(),(double)w.ArrayRawBytes()/1048576.0,(double)w.ArrayStoredBytes()/1048576.0);
     log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu coplanar_softened_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges,(unsigned long long)coplanarSoftenedTotal);
-    log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; fixed_normals=%d",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeCustomNormals?1:0);
+    log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; Normals=%d; layer_order=%s",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeNormals?1:0,options.edgeFirst?L"ByEdge-first":L"ByPolygon-first");
     log.Line(L"LayersWritten: byedge_meshes=%llu bypolygon_meshes=%llu normal_meshes=%llu fallback_normal_meshes=%llu",(unsigned long long)writtenByEdge,(unsigned long long)writtenByPolygon,(unsigned long long)writtenNormals,(unsigned long long)writtenFallbackNormals);
-    if(writtenFallbackNormals)log.Line(L"WARN: %llu mesh(es) had smoothing data that the preset cannot express as a smoothing layer; fixed normals were written instead (MaxSG drops explicit edges when there is no SG data).",(unsigned long long)writtenFallbackNormals);
+    if(writtenFallbackNormals)log.Line(L"WARN: %llu MaxSG mesh(es) have explicit edges but no SG masks; ByPolygon is not written, Normals are written (Max SG on re-derives groups from normals).",(unsigned long long)writtenFallbackNormals);
     if(zeroMaskMeshes)log.Line(L"WARN: %llu SG mesh(es) (%llu faces) have all-zero masks: MaxSG writes smoothing group 0 (expected hard in Max); Universal writes ByEdge from explicit edges.",(unsigned long long)zeroMaskMeshes,(unsigned long long)zeroMaskFaces);
     log.Line(L"Textures: texture_nodes=%llu video_nodes=%llu (external files referenced, not embedded)",(unsigned long long)textureCount,(unsigned long long)videos.size());
     log.Line(L"Coordinate system: Y-up; UnitScaleFactor=100 cm per unit (Metasequoia unit = meter); world vertices use GetGlobalInverseMatrix and normals use transpose(global); preset controls smoothing and fixed normals.");

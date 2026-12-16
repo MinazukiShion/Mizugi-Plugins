@@ -126,7 +126,8 @@
 - 根因（二进制对照/换件）：footer padding 位置、`LayerElementSmoothing` Version 101（Max 崩溃；必须 102）、`FileId`/`CreationTime` 需成对一致。
 - 修复后 Max 2023 三个预设全部导入成功（3 对象，3152/480/9792 面）。
 - **层序差异**：Max 只取第一个 Smoothing 层——`Max 平滑组`（ByPolygon）组逐面一致；`锁定外观`（Normals）SG 开时 Max 反推组；`通用`（ByEdge 第一）在 Max SG 开时拿不到 mask。Blender 要 ByEdge 第一才能编辑锐边。**单一全通道文件不能同时满足两端**；默认预设/选项需按目标选择层序（给 Max 用 MaxSG 或 ByPolygon 第一；给 Blender 用 ByEdge 第一）。
-- 仍待：M3、全通道 profile 重构、法线逐角核对。
+- **v2.12 预设重构**：`通用/全通道（默认）` = Normals + **ByPolygon 第一** + ByEdge 第二；`Max 平滑组` = Normals + ByPolygon；`锁定外观` = Normals；`Blender 可编辑` = **ByEdge 第一** + ByPolygon、无 Normals。Max 实测：通用/Max 的 SG 开组 = mask 逐面一致；Blender 可编辑单对象 sharp=4417；轮子三预设往返 0 failures；validator PASS。
+- 仍待：M3、法线逐角核对、导出选项对话框（目标/通道/层序/回退/压缩等）与来源持久化。
 
 ### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 

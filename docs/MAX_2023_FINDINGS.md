@@ -82,6 +82,14 @@ Max FBX 导入日志：`C:\Users\LENOVO\Documents\3dsmax\FBX\3dsMax2023_X64\Logs
 - `FBX Max 平滑组` 已验证可给 Max（组逐面一致）；`FBX 锁定外观` 可给 Max（Normals；SG 关保外观、SG 开由 Max 反推组）。
 - 仍待：M3（Max 自定义法线）、Max 导入后法线/外观逐角核对、Max 实机导出再导入闭环、选项/全通道 profile 重构。
 
+## 4.2 v2.12 预设重构（按第一层语义）
+
+- `通用/全通道（默认）` = Normals + **ByPolygon 第一** + ByEdge 第二 + Edges；Max SG 开→mask 组；SG 关→Normals；Blender Custom on→Normals；Blender 关→ByPolygon 0/非0（不能编辑锐边）。
+- `Max 平滑组` = Normals + ByPolygon 第一；Max SG 开→mask 组；SG 关→Normals。
+- `锁定外观` = Normals only。
+- `Blender 可编辑` = ByEdge 第一 + ByPolygon 第二，无 Normals（旧通用行为）；Blender 关 custom 可编辑锐边。
+- 实测：通用/Max/锁定 Max 导入成功；通用与 MaxSG 的 Max SG 开 group 直方图与 mask **逐面一致**；Blender 可编辑单对象 sharp=4417、flat=0；轮子三预设往返 0 failures。
+
 ## 5. 待做
 
 1. **修导出器 Max 兼容**（P0；目前 Max 完全读不了我们的文件；Max 预设未验证 → 不能宣称 Max 往返）。
