@@ -17,6 +17,8 @@
 #define SG_CLIPBOARD_MAGIC 0x31434d47u
 #define SG_CLIPBOARD_VERSION 1u
 #define SG_EDGE_STATE_NAME "edge_state"
+#define SG_AUTHOR_NORMALS_NAME "author_normals"
+#define SG_MASK_FALLBACK_NAME "sgmask_fallback"
 #define SG_E2_MASK_MARKER "sg_e2_mask_present"
 #define SG_E2_EDGE_MARKER "sg_e2_edge_present"
 #define SG_PRIVATE_UV_INFO "uvmeta"
@@ -71,7 +73,7 @@ class SmoothingGroupIOPlugin : public MQStationPlugin
 {
 public:
 	virtual void GetPlugInID(DWORD *Product, DWORD *ID) { *Product = SG_PRODUCT; *ID = SG_IO_PLUGIN; }
-	virtual const char *GetPlugInName(void) { return "SmoothingGroup IO v1.5"; }
+	virtual const char *GetPlugInName(void) { return "SmoothingGroup IO v1.6"; }
 	virtual const wchar_t *EnumString(void) { return L"平滑组数据"; }
 	virtual BOOL Initialize() { return TRUE; }
 	virtual void Exit() {}
@@ -272,6 +274,29 @@ public:
 				char numbuf[16];
 				sprintf(numbuf, "%d", oi);
 				child->SetAttribute("obj", numbuf);
+			}
+		}
+		// Persist provenance markers so a reopen does not have to guess:
+		// author_normals (FIX are authored, not SG-derived) and sgmask_fallback
+		// (groups were synthesized by boolean-island fallback, not original).
+		{
+			int authorUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+			int fallbackUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_MASK_FALLBACK_NAME);
+			for (int oi = 0; oi < numObj; oi++){
+				MQObject obj = doc->GetObject(oi);
+				if (obj == NULL) continue;
+				char enabled = 0;
+				if (authorUid > 0 && obj->GetUserData(authorUid, &enabled) && enabled){
+					MQXmlElement child = param.elem->AddChildElement("AuthorNormals");
+					char numbuf[16]; sprintf(numbuf, "%d", oi);
+					child->SetAttribute("obj", numbuf);
+				}
+				enabled = 0;
+				if (fallbackUid > 0 && obj->GetUserData(fallbackUid, &enabled) && enabled){
+					MQXmlElement child = param.elem->AddChildElement("MaskFallback");
+					char numbuf[16]; sprintf(numbuf, "%d", oi);
+					child->SetAttribute("obj", numbuf);
+				}
 			}
 		}
 
@@ -535,6 +560,26 @@ private:
 			char enabled = 1;
 			obj->SetUserData(edgeUid, &enabled);
 			if (edgeMarkerUid > 0){ obj->AllocUserData(edgeMarkerUid); obj->SetUserData(edgeMarkerUid, &enabled); }
+		}
+		{
+			int authorUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+			if (authorUid <= 0) authorUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME, 1);
+			int fallbackUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_MASK_FALLBACK_NAME);
+			if (fallbackUid <= 0) fallbackUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_MASK_FALLBACK_NAME, 1);
+			for (MQXmlElement child = elem->FirstChildElement("AuthorNormals"); child != NULL; child = elem->NextChildElement("AuthorNormals", child)){
+				int oi = atoi(child->GetAttribute("obj").c_str());
+				MQObject obj = DestObject(doc, srcdoc, param, oi);
+				if (obj == NULL || authorUid <= 0) continue;
+				obj->AllocUserData(authorUid);
+				char enabled = 1; obj->SetUserData(authorUid, &enabled);
+			}
+			for (MQXmlElement child = elem->FirstChildElement("MaskFallback"); child != NULL; child = elem->NextChildElement("MaskFallback", child)){
+				int oi = atoi(child->GetAttribute("obj").c_str());
+				MQObject obj = DestObject(doc, srcdoc, param, oi);
+				if (obj == NULL || fallbackUid <= 0) continue;
+				obj->AllocUserData(fallbackUid);
+				char enabled = 1; obj->SetUserData(fallbackUid, &enabled);
+			}
 		}
 		for (MQXmlElement child = elem->FirstChildElement("SG"); child != NULL; child = elem->NextChildElement("SG", child)){
 			int oi = atoi(child->GetAttribute("obj").c_str());
