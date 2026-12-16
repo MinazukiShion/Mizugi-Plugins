@@ -1,7 +1,14 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.12
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.13
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.13 变更（2026-12-16）— 导出选项对话框】
+- 导出时弹出 **FBX 导出选项**：目标预设下拉（通用/全通道、Max 平滑组、锁定外观、Blender 可编辑）+ 微调开关（写 Normals / 写 ByEdge / 写 ByPolygon / ByEdge 放第一层）；切换目标预设会自动填对应默认开关，可继续改。确定/取消。
+- 选择会记住（`%APPDATA%\tetraface\Metasequoia4_x64\fbx_export.ini`），下次打开预填；不同文件类型条目使用各自默认，切回对应目标时恢复上次微调。
+- 自动化/回归：设置环境变量 `FBX_OPTIONS_SILENT=1` 跳过对话框，直接用文件类型对应的预设（我们的 roundtrip host / 测试脚本使用）。
+- 实测：对话框在 MQ 4.9.1 中正常显示（467×267，按钮/开关可见）；静默模式下轮子三预设往返 `DONE failures=0`；Max/Blender 行为与 v2.12 相同。
+- 尚未做：导入选项对话框（下一步）、按目标保存多套自定义预设、导入侧选项。
 
 【v2.12 变更（2026-12-16）— 预设按“第一层”语义重构】
 - 四个导出条目（`EnumFileType`）：
