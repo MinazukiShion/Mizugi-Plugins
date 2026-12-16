@@ -34,6 +34,25 @@
 - 0/1 歧义：`ByPolygon` 值全在 {0,1} 时，无法区分“Max 组 1 的位掩码”与“Face 0/1 平滑标记”；`UCtankSmooth` 1 个网格、Blender Face 导出属于后者。分类器标为 `0/1-ambiguous`，C1 需注意。
 - 冲突：`1test3` 8 个显式网格；`1test2` 1 个；其余 G+S 一致。当前数据里 G 与 S 大冲突只出现在 8 个网格，与之前“大面积”印象不同（大面积 166k 边集中在少量网格；详见 channels md）。
 
+### A1b Max 原生样本（09:45 新发现）
+
+在磁盘上找到了**真正的 Max 2023 导出**，并核对了来源：
+
+- `C:\Users\LENOVO\Documents\3ds Max 2023\export\*.fbx`（40 个，Creator=`FBX SDK/FBX Plugins version 2020.3.1`，即 3ds Max 2023）：可解析的 32 个**全部是 N-only**（无 ByPolygon、无 ByEdge；法线 `ByPolygonVertex/Direct`）；RA 多为 1、**RO 全部缺失**；另外 7 个 0 geometry（只含节点/可能 ASCII）、2 个 ASCII 文件无法用二进制解析器读取（`MogekoMbt.fbx`、`MogekoTankHeavy2.fbx`）。
+- `C:\Users\LENOVO\Downloads\12.fbx`、`UCtank_remodel.fbx`（116 geoms）：同为 FBX SDK 2020.3.1 → Max 原生；N-only。
+- `C:\Users\LENOVO\Documents\3dsMax\import\MogekoTank279.fbx`、`3dsMax\export\12.FBX`：ASCII 或 0 geom，未解析。
+
+**结论**：**Max 2023 默认导出就是 N-only（只带显式法线）**，与官方文档一致（Smoothing Groups 默认关 → only explicit normals）。`Downloads` 里带 G/S 的 `turret`、`Turret4`、`啊实打实`、`底部1`、`悬挂` 等经 Creator 核对全是我们 ExportFBXNative v2.5/v2.7 的旧导出，不是 Max。
+
+**还没有**：Max 勾选 Smoothing Groups 的导出（ByPolygon 布局 / 层序 / 是否带 ByEdge 仍未知）→ 需要用户提供 M1，或下次用 Max 导出。
+
+对 Max 默认文件跑 `normal_classify`（N-only → 推断边）：
+- `Flak2`/`Flak3`：derived=4（误差精确 0）、custom=5（mean 1.2–3.4°，max 24–47°）；
+- `Mogeko`：custom（mean 7.3°，>2° 93.8%）；
+- `test`（Max export）：custom（mean 0.93°，max 180°，4.6% 角 >2°）；
+- `Building`：derived。
+→ Max 默认法线不全是“锐边可推导”的；不少与 SG 预览差 1–7°，且 Max 文件里**没有组信息**可供重算。**Max→MQ→Max 默认链路（N-only）必须默认保法线**；若用只写 ByEdge 的“可编辑”预设，Max 端会丢外观。
+
 ---
 
 ## A2 Blender 5.3 参考矩阵

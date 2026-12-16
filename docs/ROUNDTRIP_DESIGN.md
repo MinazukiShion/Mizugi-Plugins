@@ -26,13 +26,14 @@
 | **水杉** | facet 角、Flat/Gouraud、N() 的 Hard/Fix、CRS（仅细分） | 原生没有 SG/ByEdge；FBX 只有 EX 版原生提供；mask/显式边靠插件数据 |
 | **FBX SDK** | 只定义 ByEdge/ByPolygon 映射模式 | 不定义 32 位组语义 |
 
-### 2.2 现有样本的来源（A1，重要）
+### 2.2 现有样本的来源（A1/A1b，重要）
 
-当前没有 Max 原生导出：
-- `轮子另一种2`、`轮子6`、`1test3`、`1test2`、`5Cockpit2`、`uv_texture_output` 是 ExportFBXNative v2.5/v2.7 重导出；
-- `UCtankSmooth` 是 v2.4 重导出；
-- `UCtank`（Blender 5.2.2 LTS）、`修正版`/`0001`（Blender 5.3）是 Blender 原生；
-- 只有 `roundtrip_*` 是 v2.8；全部 `RA=1/RO=3`；Blender 原生 RA/RO 均缺。
+**已找到真正的 Max 2023 导出**：`C:\Users\LENOVO\Documents\3ds Max 2023\export\*.fbx`（40 个，Creator=`FBX SDK/FBX Plugins version 2020.3.1`）、`Downloads\12.fbx`、`UCtank_remodel.fbx`（116 geoms）。
+- **可解析的 Max 2023 导出全部是 N-only**（无法线之外的层：无 ByPolygon、无 ByEdge；`ByPolygonVertex/Direct`）；RA 多为 1，RO 缺；与官方文档一致：Max 默认导出只带显式法线（Smoothing Groups 关）。
+- 还没有 Max 勾选 Smoothing Groups 的导出；ByPolygon 布局/层序/是否带 ByEdge 待 M1 或 Max 实机。
+- 现样本来源：`轮子另一种2`、`轮子6`、`1test3`、`1test2`、`5Cockpit2`、`uv_texture_output` 是 ExportFBXNative v2.5/v2.7 重导出；`UCtankSmooth` 是 v2.4；`UCtank`（Blender 5.2.2 LTS）、`修正版`/`0001`（Blender 5.3）是 Blender 原生；`roundtrip_*` 是 v2.8（RA=1/RO=3）；Blender 原生 RA/RO 均缺。
+- `Downloads` 里 `turret`/`Turret4`/`啊实打实`/`底部1`/`悬挂` 等带 G/S 的文件经 Creator 核对是 **ExportFBXNative v2.5/v2.7 旧导出**，不是 Max。
+- **1test3 等冲突来源仍需原始 Max 文件**：当前是 v2.7 重导出；原始文件是否在 `archives` 待你确认。
 
 **`UCtank.fbx` 是 N-only（Blender 法线文件）**，不是 ByEdge；导入日志的 `edge_state_explicit=107` 是**从法线推断**的，不是文件层。C1 应把日志拆成 `edge_state_file` / `edge_state_inferred`。
 
@@ -67,6 +68,11 @@
 | 修正版（Blender 5.3，N-only） | 97 | custom 67 + derived 26 + derived_angle 4 | 39/97 | 大量真自定义法线 |
 | 0001（Blender 5.3，N-only） | 96 | custom 62 + derived 23 + derived_angle 11 | 50/96 | 同上 |
 | 5Cockpit2 的 19 个 N-only | 19 | custom 18 + derived 1 | 2/19 | 真自定义法线 |
+
+**Max 原生默认文件**（N-only；`3ds Max 2023\export`）：
+- `Flak2`/`Flak3`：derived=4（误差 0）、custom=5（mean 1.2–3.4°，max 24–47°）；
+- `Mogeko`：custom（mean 7.3°，>2° 93.8%）；`test`（Max export）：custom（mean 0.93°，max 180°，4.6% >2°）；`Building`：derived。
+- 说明 Max 默认法线也不全是“锐边可推导”；且 Max 文件里没有组信息可重算。**Max→MQ→Max 默认链路必须默认保法线**。
 
 结论：
 1. **Blender 默认平滑法线（UCtank）大部分可推导，但用 angle/area 权重，不是我们的 unweighted SG 预览**；严格按 SG 预览比会误报 17 个 custom。
@@ -194,8 +200,8 @@
 
 | # | 问题 | 选项 | 建议 |
 |---|---|---|---|
-| D1 | 默认“往返/通用”预设 | A 外观优先（写 Normals；推荐）；B 可编辑优先 | A，另留可编辑 profile |
-| D2 | `N_custom` 旋转 | A 保留 FIX + 警告；B 允许重算；C 随动（另课题） | A；derived 自动重算；angle/area derived 是否重算待定 |
+| D1 | 默认“往返/通用”预设 | A 外观优先（写 Normals；推荐）；B 可编辑优先 | **A**：Max 2023 默认导出就是 N-only，不写 Normals 的“通用”会让 Max 默认文件往返丢外观 |
+| D2 | `N_custom` 旋转 | A 保留 FIX + 警告；B 允许重算；C 随动（另课题） | A；derived 自动重算；angle/area derived 是否重算待定。注意：Max 默认 N-only 意味着大量文件是 `N_custom`→旋转问题主要在这里 |
 | D3 | 预设结构 | A 3 个+开关；B 4–5 profile | B |
 | D4 | `N_derived_angle/area` 是否算 derived（旋转重算会改成 unweighted 外观） | 算 / 不算（当 custom） | 需看 Max 参考与你的偏好 |
 | D5 | `自带法线` 行为 | 保留现状 / 恢复打开快照 / 只清预览 | 建议“恢复快照”，但影响现有工作流 |
