@@ -1,5 +1,5 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.8
+// ExportFBXNative for Metasequoia v2.9
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
 // per-corner normals, all available UV channels, and edge indices.
@@ -35,6 +35,13 @@ static const char *SG_PRIMARY_UV_NAME = "primaryuv";
 static const char *SG_PRIVATE_UV_FACE_PREFIX = "uvset:";
 static const uint32_t SG_PRIVATE_UV_MAX = 16;
 struct PrivateUVInfo { uint32_t count,maxCorners; wchar_t names[SG_PRIVATE_UV_MAX][64]; };
+// Coplanar softening: when ByEdge is derived from SG masks, an edge whose
+// incident faces differ by less than this angle is treated as smooth even if
+// the masks do not intersect. This keeps triangulation cuts on planar patches
+// from becoming sharp edges (Max "no smoothing group" = flat shading, which on
+// coplanar faces is visually identical). Explicit edge state / creases still
+// win. 0.5 degrees.
+static const double COPLANAR_SOFT_COS = 0.9999619230641713;
 
 class FbxWriter {
 public:
@@ -293,8 +300,9 @@ struct MeshData {
     std::vector<double> vertices,normals; std::vector<int32_t> polygonIndices,edges,faceMaterials,smoothing,faceMasks;
     std::vector<UVSetData> uvSets; std::vector<int> usedMaterials;
     int smoothingMode;
+    int coplanarSoftenedEdges;
     double bboxMin[3],bboxMax[3];
-    MeshData():obj(NULL),sourceIndex(-1),hasMesh(false),modelId(0),geomId(0),attributeId(0),smoothingMode(0){bboxMin[0]=bboxMin[1]=bboxMin[2]=0;bboxMax[0]=bboxMax[1]=bboxMax[2]=0;}
+    MeshData():obj(NULL),sourceIndex(-1),hasMesh(false),modelId(0),geomId(0),attributeId(0),smoothingMode(0),coplanarSoftenedEdges(0){bboxMin[0]=bboxMin[1]=bboxMin[2]=0;bboxMax[0]=bboxMax[1]=bboxMax[2]=0;}
 };
 struct MaterialData { int sourceIndex; int64_t id; std::string name; MQMaterial material; TextureSlotData diffuse,alpha,bump; MaterialData():sourceIndex(-1),id(0),material(NULL){} };
 
@@ -471,7 +479,7 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
     if(edgeUid>0&&sceneObj->GetUserData(edgeUid,&edgeState)&&edgeState)m.smoothingMode|=1;
     int smoothingUid=doc->FindFaceUserData(SG_PRODUCT,SG_PLUGIN,SG_UDATA_NAME);
     bool hasSGData=false;
-    struct EdgeIncident { std::vector<uint32_t> masks; std::vector<char> sharp; };
+    struct EdgeIncident { std::vector<uint32_t> masks; std::vector<char> sharp; std::vector<MQPoint> fnormals; };
     std::map<std::pair<int,int>,int32_t> edgeMap;
     std::vector<EdgeIncident> edgeIncidents;
 
@@ -484,6 +492,15 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
         int mat=obj->GetFaceMaterial(fi);if(mat<0||mat>=doc->GetMaterialCount())mat=-1;
         if(std::find(m.usedMaterials.begin(),m.usedMaterials.end(),mat)==m.usedMaterials.end())m.usedMaterials.push_back(mat);
         uint32_t faceMask=0;if(smoothingUid>0 && obj->GetFaceUserData(smoothingUid,fi,&faceMask))hasSGData=true;
+        MQPoint faceNormal(0,0,0);
+        {
+            MQPoint p0=obj->GetVertex(vi[0]),p1=obj->GetVertex(vi[1]),p2=obj->GetVertex(vi[2]);
+            double ux=p1.x-p0.x,uy=p1.y-p0.y,uz=p1.z-p0.z;
+            double vx=p2.x-p0.x,vy=p2.y-p0.y,vz=p2.z-p0.z;
+            double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+            double l=sqrt(nx*nx+ny*ny+nz*nz);
+            if(l>1e-12)faceNormal=MQPoint((float)(nx/l),(float)(ny/l),(float)(nz/l));
+        }
         int32_t localCorner=(int32_t)m.polygonIndices.size();
         for(int k=0;k<n;k++){
             int originalCorner=n-1-k;int v=vi[originalCorner];
@@ -513,6 +530,7 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
             }else edgeIndex=found->second;
             if(m.smoothingMode&1)edgeIncidents[edgeIndex].sharp.push_back(obj->GetFaceEdgeCrease(fi,previousCorner)>=0.5f?1:0);
             if(smoothingUid>0)edgeIncidents[edgeIndex].masks.push_back(faceMask);
+            edgeIncidents[edgeIndex].fnormals.push_back(faceNormal);
         }
         m.faceMaterials.push_back(mat);
         m.faceMasks.push_back((int32_t)faceMask);
@@ -528,9 +546,27 @@ static bool BuildMeshData(MQDocument doc,MQObject sceneObj,MQObject geometryObj,
                 for(size_t j=0;j<edgeIncidents[i].sharp.size();j++)if(edgeIncidents[i].sharp[j]){smooth=false;break;}
             }
             if(smooth&&!(m.smoothingMode&1)&&(m.smoothingMode&2)){
-                for(size_t a=0;a<edgeIncidents[i].masks.size()&&smooth;a++)
-                    for(size_t b=a+1;b<edgeIncidents[i].masks.size();b++)
-                        if((edgeIncidents[i].masks[a]&edgeIncidents[i].masks[b])==0){smooth=false;break;}
+                // Coplanar softening: if all incident faces are coplanar within
+                // 0.5 degrees, keep the edge smooth even when the SG masks do
+                // not share a group. This stops triangulation cuts on planar
+                // patches from becoming sharp edges. Explicit edge state
+                // (smoothingMode&1) is handled above and never softened here.
+                bool coplanar=true;
+                const std::vector<MQPoint> &fn=edgeIncidents[i].fnormals;
+                for(size_t a=0;a<fn.size()&&coplanar;a++)
+                    for(size_t b=a+1;b<fn.size();b++)
+                        if(fn[a].x*fn[b].x+fn[a].y*fn[b].y+fn[a].z*fn[b].z<COPLANAR_SOFT_COS){coplanar=false;break;}
+                if(!coplanar){
+                    for(size_t a=0;a<edgeIncidents[i].masks.size()&&smooth;a++)
+                        for(size_t b=a+1;b<edgeIncidents[i].masks.size();b++)
+                            if((edgeIncidents[i].masks[a]&edgeIncidents[i].masks[b])==0){smooth=false;break;}
+                }else{
+                    bool maskHard=false;
+                    for(size_t a=0;a<edgeIncidents[i].masks.size()&&!maskHard;a++)
+                        for(size_t b=a+1;b<edgeIncidents[i].masks.size();b++)
+                            if((edgeIncidents[i].masks[a]&edgeIncidents[i].masks[b])==0){maskHard=true;break;}
+                    if(maskHard)m.coplanarSoftenedEdges++;
+                }
             }
             m.smoothing.push_back(smooth?1:0);
         }
@@ -666,7 +702,7 @@ static const char *ExportFileTypeName(int index){
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.8 (Universal / MaxSG / Locked Appearance)";}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.9 (Universal / MaxSG / Locked Appearance)";}
     virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
     virtual const char *EnumFileExt(int i){return i>=0&&i<3?"fbx":NULL;}
     virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options=MakeFBXOptions(index);return WriteFBX(filename,doc,options)?TRUE:FALSE;}
@@ -748,10 +784,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.8");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.9");w.End();w.End(true);
     unsigned char fid[16]={0};FILETIME ft;GetSystemTimeAsFileTime(&ft);memcpy(fid,&ft,8);DWORD pid=GetCurrentProcessId(),tick=GetTickCount();memcpy(fid+8,&pid,4);memcpy(fid+12,&tick,4);std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];sprintf(ct,"%04u-%02u-%02u %02u:%02u:%02u:%03u",(unsigned)now.wYear,(unsigned)now.wMonth,(unsigned)now.wDay,(unsigned)now.wHour,(unsigned)now.wMinute,(unsigned)now.wSecond,(unsigned)now.wMilliseconds);
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.8");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.9");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -806,13 +842,14 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
         w.Begin("C");w.PropStr("OO");w.PropI64(objects[i].modelId);w.PropI64(parentId);w.End();
     }
     w.End(true);w.Begin("Takes");w.Begin("Current");w.PropStr("");w.End();w.End(true);
-    size_t polygonTotal=0,cornerTotal=0,uvSetTotal=0,explicitMeshes=0,sgMeshes=0,smoothEdges=0,sharpEdges=0;
+    size_t polygonTotal=0,cornerTotal=0,uvSetTotal=0,explicitMeshes=0,sgMeshes=0,smoothEdges=0,sharpEdges=0,coplanarSoftenedTotal=0;
     size_t writtenByEdge=0,writtenByPolygon=0,writtenNormals=0,writtenFallbackNormals=0,zeroMaskMeshes=0,zeroMaskFaces=0;
     for(size_t i=0;i<objects.size();i++){
         polygonTotal+=objects[i].faceMaterials.size();cornerTotal+=objects[i].polygonIndices.size();uvSetTotal+=objects[i].uvSets.size();
         if(objects[i].smoothingMode&1)explicitMeshes++;
         if(objects[i].smoothingMode&2)sgMeshes++;
         for(size_t j=0;j<objects[i].smoothing.size();j++){if(objects[i].smoothing[j])smoothEdges++;else sharpEdges++;}
+        coplanarSoftenedTotal+=objects[i].coplanarSoftenedEdges;
         if(!objects[i].hasMesh)continue; // Null nodes have no Geometry/layers
         // Actual layers written by WriteGeometry (same decision logic).
         const bool hasSG=(objects[i].smoothingMode&2)!=0;
@@ -831,10 +868,10 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.8: SUCCESS");
+    log.Line(L"ExportFBXNative v2.9: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
-    log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges);
+    log.Line(L"Smoothing: explicit_meshes=%llu SG_meshes=%llu smooth_edges=%llu sharp_edges=%llu coplanar_softened_edges=%llu (explicit edge state overrides SG)",(unsigned long long)explicitMeshes,(unsigned long long)sgMeshes,(unsigned long long)smoothEdges,(unsigned long long)sharpEdges,(unsigned long long)coplanarSoftenedTotal);
     log.Line(L"Preset: %d; ByEdge=%d; ByPolygon=%d; fixed_normals=%d",(int)options.preset,options.writeByEdge?1:0,options.writeByPolygon?1:0,options.writeCustomNormals?1:0);
     log.Line(L"LayersWritten: byedge_meshes=%llu bypolygon_meshes=%llu normal_meshes=%llu fallback_normal_meshes=%llu",(unsigned long long)writtenByEdge,(unsigned long long)writtenByPolygon,(unsigned long long)writtenNormals,(unsigned long long)writtenFallbackNormals);
     if(writtenFallbackNormals)log.Line(L"WARN: %llu mesh(es) had smoothing data that the preset cannot express as a smoothing layer; fixed normals were written instead (MaxSG drops explicit edges when there is no SG data).",(unsigned long long)writtenFallbackNormals);

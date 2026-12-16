@@ -1,7 +1,10 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.4
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.5
 ==================================================
 
 基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
+
+【v1.9.5 变更（2026-12-16）】
+- **共面软化配套（0.5°）**：比较 ByEdge 与 mask 推导结果时，相邻面二面角 < 0.5° 的共面边差异一律视为派生，不再判成显式覆盖（ExportFBXNative v2.9 会在这些边写 soft）。这样“平面三角化、不加平滑组”的文件重导后仍是 SG mask 权威、可继续改组；旧导出（共面 ByEdge=hard）也兼容。
 
 【v1.9.4 变更（2026-12-16 全量检修）】
 - ByEdge 与 ByPolygon mask 推导逐边一致时不再写入 edge_state/折痕：避免 SG 预览被“显式折痕优先”锁死，导入后改分组立即生效。只有真正与 mask 不一致的显式边（或无 mask 的 ByEdge）才保留显式覆盖。

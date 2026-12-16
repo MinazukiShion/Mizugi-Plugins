@@ -55,3 +55,24 @@ Max 的“无平滑组”是**面级 flat**；Blender 的 flat 是 `sharp_face`�
 1. **P0（小改动、低风险）**：`BuildMeshData` 的 mask→ByEdge 加“共面软化”（二面角 < 1° 且非显式）；ImportFBX 派生判断同步；SG 预览可选（外观不变，可不改）；验证：重导后仍 derived、Blender sharp 下降、外观一致。
 2. **P1（按对象/目标 profile）**：对“单组/全 flat”对象用 ByPolygon 0/1 Face 层代替 ByEdge；多组对象保留 ByEdge + 共面软化；或提供“Blender Flat/Face” profile；与 D1/D3 一起定。
 3. **验证**：`coplanar_edges.py` 前后对比；Blender 导入 sharp 数；轮子另一种2/轮子5/1test2/5Cockpit2；边界/非流形；确认 Max 端平面对应（Max 读 mask 不变）。
+
+## 5. 已实现结果（2026-12-16 10:20，ExportFBXNative v2.9 + ImportFBX v1.9.5）
+
+阈值按用户选择：**0.5°**。改动：
+- `ExportFBXNative.cpp`：mask→ByEdge 时，相邻面二面角 < 0.5° 且非显式边 → soft；显式边保持；mask 不变；日志 `coplanar_softened_edges`。
+- `ImportFBX.cpp`：ByEdge/mask 差异若在共面边（<0.5°）上，视为派生，不算显式覆盖（与导出共用规则）。
+- `validate_fbx.py`：ByEdge/mask 差异按共面/非共面分开；共面差异不报冲突；全零 mask 冲突按非共面边判断；输出共面软化计数。
+- `fbx_audit.py` / `fbx_channels.py` / `coplanar_edges.py`：区分 `coplanar_mismatch` 与 `explicit_mismatch`。
+
+验证（`轮子另一种2` 经 `RoundtripPlaneHost`：导入 → 三预设导出 → 重导入）：
+- 导出日志：`Smoothing: ... sharp_edges=12757 coplanar_softened_edges=1480`（改前 sharp 14237）。
+- 导出文件：共面硬边（<1°）**1480 → 0**；sharp 14237 → **12757**（−1480）。
+- Blender 5.3 导入：sharp **14237 → 12757**；外观域 CORNER；无 custom。
+- 重导入 universal：`edge_state_derived=3 edge_state_explicit=0`（改前也 derived）→ 新导出的共面 soft 没有被误判成显式覆盖；mask 仍权威、可继续改组。
+- `plane_rt_universal/maxsg/locked.fbx`：validator PASS（只有原有非流形警告）。
+- UCtank 往返回归：**failures=0**（显式边路径不受影响；`coplanar_softened_edges=0`）。
+
+尚未做 / 注意：
+- **弯曲的 flat 面**（非共面）仍会被编码为全锐边；这是 B 项（ByPolygon 0/1 Face 层）的范畴，待 profile 设计；平面切割线已解决。
+- **顺带发现（与共面无关、改前改后一致）**：`轮子另一种2` 的 **Locked** 往返出现 normals 不一致（13,088 / 50,672 角，max 误差 0.706）；universal/maxsg 往返 0 failures。待单独排查（`plane_rt_audit.txt` 中 `NORMAL_FAIL`，obj3 的 reimport 实际值像 face/auto 法线，而文件内 Normals 是平滑值；疑在导入 FIX 或快照时序）。
+- 阈值 0.5°；若希望容忍轻微不共面的三角化平面，可改 `COPLANAR_SOFT_COS`（导入/导出两处）。

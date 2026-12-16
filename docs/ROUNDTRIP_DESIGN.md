@@ -80,7 +80,15 @@
 3. 若把 angle/area-derived 也算 derived 并在旋转/接管时重算为 SG unweighted 预览，外观会变（UCtank mean 0–0.5°、个别 12–180° 坏角/退化；`Cockpit_Scroll_Wheels` mean 1.13°）→ **D4**。
 4. 可行路线：给 SG 预览加权重模式（angle/area），或保留 FIX 并在旋转时按原权重重算（C2 实现细节）；或接受外观微变。**待 D2/D4**。
 
-### 2.5 多 smoothing 层读取顺序（Blender 5.3 实测）
+### 2.5 平面/共面锐边（已在 v2.9/v1.9.5 实现 0.5°）
+
+- 症状：平面切成三角面、不加平滑组时，切割线（以及平面内部边）全部变锐边。原因：mask=0/不同组 → 推导 ByEdge hard，不看几何。
+- 实现：**共面软化 0.5°**（用户选定）：相邻面二面角 < 0.5° 且非显式边 → soft；mask 不变；显式边优先。导入/导出共用规则，共面差异不算显式覆盖。
+- `轮子另一种2` 实测：共面硬边 1480→0；sharp 14237→12757；Blender sharp 14237→12757；重导 `edge_state_derived=3/explicit=0`；UCtank 回归 0 failures。
+- 未做：**弯曲 flat 面**（非共面）仍全锐边；B 项（ByPolygon 0/1 Face 层 / flat 面编码）待 profile 设计。
+- 顺带发现：`轮子另一种2` Locked 往返 normals 不一致（13,088/50,672，max 0.706；改前改后一致），与共面无关，待排查；universal/maxsg 为 0。
+
+### 2.6 多 smoothing 层读取顺序（Blender 5.3 实测）
 
 - `轮子另一种2.fbx`（ByEdge[0]+ByPolygon[1]，无 N）：sharp=14,237 = ByEdge 硬边数；custom 开关无影响 → **Blender 读第一层 ByEdge，忽略第二层 ByPolygon**。
 - `1test2.fbx`（同层序）：sharp=102,888；同样读 ByEdge。

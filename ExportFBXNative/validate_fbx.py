@@ -259,6 +259,10 @@ def validate(path):
             errors.append("Model %s RotationOrder is %r (expected 3/YXZ)" % (mid, ro))
         if ro is not None and ra not in (True, 1):
             errors.append("Model %s lacks RotationActive=true (Blender ignores RotationOrder)" % mid)
+    # Coplanar softening (0.5 deg): mask/ByEdge differences on edges whose
+    # incident faces are coplanar are not explicit override conflicts.
+    COS_COPLANAR = 0.9999619230641713
+    coplanar_diff_total = 0
     uv_layer_names = set()
     for mid in model_ids:
         m=model_mats[mid]
@@ -367,6 +371,34 @@ def validate(path):
                 for k in range(n):
                     a,b=vs[k],vs[(k+1)%n]
                     inc[(min(a,b),max(a,b))].append(fi)
+            # geometric face normals for coplanarity checks
+            face_normals=[]
+            for fi,(a0,b0) in enumerate(starts):
+                vs=[vv_at(vi,k) for k in range(a0,b0)]
+                if len(vs)>=3:
+                    ia,ib,ic=vs[0],vs[1],vs[2]
+                    px,py,pz=vc[3*ia],vc[3*ia+1],vc[3*ia+2]
+                    qx,qy,qz=vc[3*ib],vc[3*ib+1],vc[3*ib+2]
+                    rx,ry,rz=vc[3*ic],vc[3*ic+1],vc[3*ic+2]
+                    ux,uy,uz=qx-px,qy-py,qz-pz
+                    vx1,vy1,vz1=rx-px,ry-py,rz-pz
+                    nx=uy*vz1-uz*vy1; ny=uz*vx1-ux*vz1; nz=ux*vy1-uy*vx1
+                    l=math.sqrt(nx*nx+ny*ny+nz*nz)
+                    face_normals.append((nx/l,ny/l,nz/l) if l>1e-12 else None)
+                else:
+                    face_normals.append(None)
+            def edge_coplanar(fl):
+                if len(fl) < 2:
+                    return True
+                for i in range(len(fl)):
+                    ni=face_normals[fl[i]] if fl[i] < len(face_normals) else None
+                    if ni is None: return False
+                    for j in range(i+1,len(fl)):
+                        nj=face_normals[fl[j]] if fl[j] < len(face_normals) else None
+                        if nj is None: return False
+                        if ni[0]*nj[0]+ni[1]*nj[1]+ni[2]*nj[2] < COS_COPLANAR:
+                            return False
+                return True
             boundary=sum(1 for fl in inc.values() if len(fl)<2)
             nonman=sum(1 for fl in inc.values() if len(fl)>2)
             if repeated_faces:
@@ -392,7 +424,7 @@ def validate(path):
                     else:
                         a,b=vv_at(vi,cidx),vv_at(vi,cidx+1)
                     pair2val[(min(a,b),max(a,b))]=sm_byedge[ei] if ei<len(sm_byedge) else 0
-                mism=0; checked=0
+                mism=0; checked=0; explicit_mism=0; coplanar_mism=0
                 for key,fl in inc.items():
                     val=pair2val.get(key)
                     if val is None: continue
@@ -405,12 +437,16 @@ def validate(path):
                             for j in range(i+1,len(fl)):
                                 if (sm_masks[fl[i]] & sm_masks[fl[j]])==0: exp=0; break
                             if not exp: break
-                    if exp!=val: mism+=1
+                    if exp!=val:
+                        mism+=1
+                        if edge_coplanar(fl): coplanar_mism+=1
+                        else: explicit_mism+=1
+                coplanar_diff_total+=coplanar_mism
                 if all(m==0 for m in sm_masks):
-                    if sm_byedge is not None:
-                        warnings.append("Geometry %s has all-zero ByPolygon masks (%d faces) while ByEdge is present (conflict; MaxSG writes group 0)" % (geom,len(sm_masks)))
-                if mism:
-                    warnings.append("Geometry %s: ByEdge differs from mask-derived on %d/%d edges (explicit edge override)" % (geom,mism,checked))
+                    if sm_byedge is not None and explicit_mism:
+                        warnings.append("Geometry %s has all-zero ByPolygon masks (%d faces) while ByEdge conflicts on %d non-coplanar edges (MaxSG writes group 0)" % (geom,len(sm_masks),explicit_mism))
+                if explicit_mism:
+                    warnings.append("Geometry %s: ByEdge differs from mask-derived on %d/%d edges (explicit edge override; %d coplanar differences ignored)" % (geom,explicit_mism,checked,coplanar_mism))
 
             layer=first(g,'Layer')
             if not layer or pval(layer,0) != 0:
@@ -468,6 +504,8 @@ def validate(path):
         elif uvs not in uv_layer_names:
             errors.append("Texture UVSet %r does not match any UV layer name (%s)" % (uvs, sorted(uv_layer_names)[:6]))
 
+    if coplanar_diff_total:
+        print("Coplanar ByEdge/mask differences (softened, not a conflict):",coplanar_diff_total)
     print("FBX version:",version)
     print("File size:",len(data))
     print("Object counts:",dict(type_counts))

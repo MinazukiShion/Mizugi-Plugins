@@ -1,7 +1,12 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.8
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.9
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.9 变更（2026-12-16）】
+- **共面软化（0.5°）**：由 SG mask 推导 ByEdge 时，若相邻面二面角 < 0.5°（三角化后的平面、平直面板），即使 mask=0 或不同组也写 soft；显式边（edge_state/折痕）仍优先；mask 本身不改。修复“平面切成三角面、不加平滑组时切割线全变锐边”。日志新增 `coplanar_softened_edges`。
+- `validate_fbx.py`：ByEdge/mask 差异按共面/非共面分开统计，共面差异不再报冲突（输出 `Coplanar ByEdge/mask differences (softened, not a conflict): N`）；全零 mask 冲突仅按非共面边判断。
+- 需配套 ImportFBX v1.9.5（同一 0.5° 规则；共面边上的 ByEdge/mask 差异不算显式覆盖）。
 
 【v2.8 变更（2026-12-16 全量检修）】
 - 模板与每个 Model 写入 RotationActive=true：Blender 4.2.3/5.3 才会按 RotationOrder=3(YXZ) 解释 Lcl Rotation；多轴局部旋转已验证（RotationActive 缺失时 Blender 按 XYZ，矩阵差 0.0514；修复后按 YXZ，差 5.8e-11）。

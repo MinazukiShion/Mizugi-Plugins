@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.9.4
+//   ImportFBX for Metasequoia  v1.9.5
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
@@ -76,7 +76,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.4 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.5 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -240,7 +240,7 @@ static const std::vector<int32_t> *RawMasksForMeshCached(FBXImportContext &ctx, 
 }
 
 struct FBXEdgeImport {
-	int face, edge;
+	int face, edge, fbxFace;
 	uint32_t a, b, mask;
 	ufbx_vec3 normalA, normalB;
 };
@@ -260,6 +260,11 @@ static double NormalDot(ufbx_vec3 a, ufbx_vec3 b)
 	if (al < 1e-12 || bl < 1e-12) return -1.0;
 	return (a.x*b.x + a.y*b.y + a.z*b.z) / (al*bl);
 }
+
+// Shared with ExportFBXNative: mask/ByEdge differences on edges whose incident
+// faces are coplanar within 0.5 degrees are not an explicit override (the
+// exporter writes those edges smooth as "coplanar softening").
+static const double COPLANAR_SOFT_COS = 0.9999619230641713;
 
 // Map an FBX uv set name to a document UV channel ID. Channel 0 is the
 // default channel written with classic SetFaceCoordinate.
@@ -512,7 +517,7 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 					uint32_t b = mesh->vertex_indices.data[nextCorner];
 					std::pair<uint32_t,uint32_t> key = std::make_pair(std::min(a,b),std::max(a,b));
 					FBXEdgeImport current;
-					current.face = face; current.edge = mqEdge; current.a = a; current.b = b;
+					current.face = face; current.edge = mqEdge; current.fbxFace = (int)fi; current.a = a; current.b = b;
 					current.mask = hasRawFaceMasks ? (uint32_t)(*rawFaceMasks)[fi] : 0u;
 					current.normalA.x=current.normalA.y=current.normalA.z=0.0;
 					current.normalB.x=current.normalB.y=current.normalB.z=0.0;
@@ -549,6 +554,33 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 		// edges priority, so SG group edits would silently stop affecting the
 		// normals. Only a ByEdge layer that genuinely differs from the masks (or
 		// a mesh without masks) is kept as explicit edge state.
+		// Face normals (FBX space) for coplanarity checks below.
+		std::vector<ufbx_vec3> faceNormals(mesh->faces.count);
+		std::vector<unsigned char> faceNormalState(mesh->faces.count, 0); // 0 unknown, 1 invalid, 2 valid
+		auto faceNormalAt = [&](int ffi, ufbx_vec3 &out)->bool {
+			if (ffi < 0 || (size_t)ffi >= mesh->faces.count) return false;
+			unsigned char &st = faceNormalState[(size_t)ffi];
+			if (st == 0){
+				st = 1;
+				ufbx_face f = mesh->faces.data[ffi];
+				if (f.num_indices >= 3){
+					ufbx_vec3 p0 = mesh->vertices.data[mesh->vertex_indices.data[f.index_begin]];
+					ufbx_vec3 p1 = mesh->vertices.data[mesh->vertex_indices.data[f.index_begin + 1]];
+					ufbx_vec3 p2 = mesh->vertices.data[mesh->vertex_indices.data[f.index_begin + 2]];
+					double ux = p1.x-p0.x, uy = p1.y-p0.y, uz = p1.z-p0.z;
+					double vx = p2.x-p0.x, vy = p2.y-p0.y, vz = p2.z-p0.z;
+					double nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+					double l = sqrt(nx*nx + ny*ny + nz*nz);
+					if (l > 1e-12){
+						faceNormals[(size_t)ffi] = ufbx_vec3{(ufbx_real)(nx/l),(ufbx_real)(ny/l),(ufbx_real)(nz/l)};
+						st = 2;
+					}
+				}
+			}
+			if (st != 2) return false;
+			out = faceNormals[(size_t)ffi];
+			return true;
+		};
 		bool derivedExplicitEdges = false;
 		if (hasExplicitSmoothing && hasRawFaceMasks && !inferEdgeState){
 			derivedExplicitEdges = true;
@@ -562,7 +594,23 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 				for (size_t i = 0; i < inc.size() && expectedSmooth; ++i)
 					for (size_t j = i + 1; j < inc.size(); ++j)
 						if ((inc[i].mask & inc[j].mask) == 0){ expectedSmooth = false; break; }
-				if (storedSmooth != expectedSmooth){ derivedExplicitEdges = false; break; }
+				if (storedSmooth != expectedSmooth){
+					// Coplanar softening (shared rule with ExportFBXNative): on
+					// edges whose incident faces are coplanar within 0.5 deg,
+					// ByEdge/mask differences do not make the edge explicit.
+					bool coplanar = true;
+					for (size_t i = 0; i < inc.size() && coplanar; ++i){
+						ufbx_vec3 na;
+						if (!faceNormalAt(inc[i].fbxFace, na)){ coplanar = false; break; }
+						for (size_t j = i + 1; j < inc.size(); ++j){
+							ufbx_vec3 nb;
+							if (!faceNormalAt(inc[j].fbxFace, nb)){ coplanar = false; break; }
+							double d = na.x*nb.x + na.y*nb.y + na.z*nb.z;
+							if (d < COPLANAR_SOFT_COS){ coplanar = false; break; }
+						}
+					}
+					if (!coplanar){ derivedExplicitEdges = false; break; }
+				}
 			}
 		}
 		if (derivedExplicitEdges){
