@@ -115,6 +115,12 @@
 - 规格先行：源类型、导入/导出参数、预设表、目标端开关结果、回退/警告、验收矩阵、未验证项（Max M1/M2/M3、Max 实机）均已列入。
 - Max 2023 已定位：`D:\Autodesk\autodesk\3ds Max 2023`；batch 启动被 Autodesk 许可界面阻塞（`LICENSE_NOT_CHECKED_OUT`），需激活后做实机验证。
 
+### 2.82 Max 2023 实机（2026-12-16）
+
+- Max 2023 写 **FBX 7700**（25 字节节点头）+ zlib 数组；默认 N-only；M1（勾 SG）mask 1/2/4/3/0、重叠 3 保留；导入 SG 开→组还原，关→组 0；N-only + SG 开→Max 反推组。
+- Import v1.9.7：raw 读取支持 7.5+/7700；M1/M1-large `raw_mask_hits=1/0, islands=0`；M2 推断边改为 derived。
+- **阻塞**：Max 2023 拒绝导入我们的导出（`importFile=false`；旧 v2.7 也失败）；Max/Blender 文件正常；已排除材质/UV/法线/平滑/边/层/压缩/模板/SceneInfo/core-only；根因待定位（见 `docs/MAX_2023_FINDINGS.md`）。在此之前 Max 预设未验证。
+
 ### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 
 - `轮子另一种2.fbx`（ByEdge[0]+ByPolygon[1]，无 N）：sharp=14,237 = ByEdge 硬边数；custom 开关无影响 → **Blender 读第一层 ByEdge，忽略第二层 ByPolygon**。
