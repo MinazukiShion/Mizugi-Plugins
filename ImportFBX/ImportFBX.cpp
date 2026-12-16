@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   ImportFBX for Metasequoia  v1.9.5
+//   ImportFBX for Metasequoia  v1.9.6
 //
 //     FBX import via ufbx (https://github.com/ufbx/ufbx, MIT).
 //     Meshes + scene hierarchy + all UV sets + materials with
@@ -28,11 +28,13 @@
 #include <algorithm>
 #include "MQBasePlugin.h"
 #include "ufbx.h"
+#include "../ExportFBXNative/third_party/miniz/miniz.h"
 
 #define SG_PRODUCT 0x53473031
 #define SG_PLUGIN  0x7C49A2E1
 #define SG_EDGE_STATE_NAME "edge_state"
 #define SG_AUTHOR_NORMALS_NAME "author_normals"
+#define SG_MASK_FALLBACK_NAME "sgmask_fallback"
 #define SG_UDATA_NAME "sgmask"
 #define SG_PRIVATE_UV_INFO "uvmeta"
 #define SG_PRIMARY_UV_NAME "primaryuv"
@@ -76,7 +78,7 @@ public:
 		*Product = 0x46425849;
 		*ID      = 0x4A3C1187;
 	}
-	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.5 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
+	virtual const char *GetPlugInName(void) { return "FBX Import (ufbx) v1.9.6 (scene, local TRS, multi-UV, textures, smoothing groups)"; }
 	virtual const char *EnumFileType(int index) { return index == 0 ? "FBX" : NULL; }
 	virtual const char *EnumFileExt(int index)
 	{
@@ -95,6 +97,8 @@ struct FBXImportContext {
 	int edgeStateUid = -1;
 	int authorNormalsUid = -1;
 	int authorMarkerStored = 0;
+	int maskFallbackUid = -1;
+	int maskFallbackMeshCount = 0;
 	int sgMaskUid = -1;
 	int privateMetaUid = -1;
 	int primaryNameUid = -1;
@@ -145,9 +149,27 @@ static bool ParseRawFbxProperty(const std::vector<unsigned char> &b, size_t &p, 
 		if (p+12 > end) return false;
 		uint32_t count = RawU32(b,p), encoding = RawU32(b,p+4), bytes = RawU32(b,p+8); p += 12;
 		if (bytes > end-p) return false;
-		if (t == 'i' && node.name == "Smoothing" && encoding == 0 && bytes == (uint64_t)count*4ull && count < 10000000u){
-			node.intArray.reserve(count);
-			for (uint32_t i = 0; i < count; i++) node.intArray.push_back((int32_t)RawU32(b,p+(size_t)i*4));
+		if (t == 'i' && node.name == "Smoothing" && (encoding == 0 || encoding == 1) && count < 10000000u){
+			if (encoding == 0 && bytes == (uint64_t)count*4ull){
+				node.intArray.reserve(count);
+				for (uint32_t i = 0; i < count; i++) node.intArray.push_back((int32_t)RawU32(b,p+(size_t)i*4));
+			}else if (encoding == 1){
+				// Max/Blender and our own v2.10+ exports store FBX arrays as
+				// zlib streams (encoding=1). Without this the original masks
+				// were silently replaced by boolean-island fallback groups.
+				std::vector<unsigned char> out((size_t)count*4ull);
+				mz_ulong outLen = (mz_ulong)out.size();
+				if (mz_uncompress(out.data(), &outLen, &b[p], (mz_ulong)bytes) == MZ_OK && outLen == (mz_ulong)out.size()){
+					node.intArray.reserve(count);
+					for (uint32_t i = 0; i < count; i++){
+						uint32_t v = (uint32_t)out[(size_t)i*4]
+						           | ((uint32_t)out[(size_t)i*4+1] << 8)
+						           | ((uint32_t)out[(size_t)i*4+2] << 16)
+						           | ((uint32_t)out[(size_t)i*4+3] << 24);
+						node.intArray.push_back((int32_t)v);
+					}
+				}
+			}
 		}
 		p += (size_t)bytes; return true;
 	}
@@ -412,6 +434,7 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 	std::vector<UVImportChannel> uvSets;
 	std::vector<std::pair<int,size_t> > mqFaces;
 	std::vector<FBXPendingNormal> pendingNormals;
+	bool maskFallback = false;
 	ufbx_matrix normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
 	if (mesh){
 		// Register all UV sets before materials so texture UV bindings match.
@@ -727,6 +750,8 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 				if (mask) ctx.sgFaceCount++;
 			}
 			ctx.sgIslandCount += (int)islandFaces.size();
+			FBXLog("WARN: raw ByPolygon masks unavailable for %s; rebuilt %d smoothing island(s) as groups (original group IDs/overlap not preserved)", mesh->name.data ? mesh->name.data : "?", (int)islandFaces.size());
+			maskFallback = true;
 		}
 		obj->UpdateNormal();
 		// Generate defaults first; then restore explicit FBX corner normals.
@@ -751,6 +776,14 @@ static void ImportNode(FBXImportContext &ctx, ufbx_node *node, int depth)
 		bool storedOK = obj->GetUserData(ctx.authorNormalsUid, &readback) && readback != 0;
 		if (storedOK) ctx.authorMarkerStored++;
 		ctx.authorNormalMeshCount++;
+	}
+	if (obj != NULL && maskFallback && ctx.maskFallbackUid > 0){
+		// Mark synthesized groups so later stages can tell them from original
+		// ByPolygon masks (they must not be treated as authored groups).
+		obj->AllocUserData(ctx.maskFallbackUid);
+		char enabled = 1;
+		obj->SetUserData(ctx.maskFallbackUid, &enabled);
+		ctx.maskFallbackMeshCount++;
 	}
 	if (mesh){
 		for (size_t ui = 0; ui < uvSets.size(); ui++){
@@ -812,6 +845,9 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 	ctx.authorNormalsUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
 	if (ctx.authorNormalsUid <= 0)
 		ctx.authorNormalsUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME, 1);
+	ctx.maskFallbackUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_MASK_FALLBACK_NAME);
+	if (ctx.maskFallbackUid <= 0)
+		ctx.maskFallbackUid = doc->CreateObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_MASK_FALLBACK_NAME, 1);
 	ctx.sgMaskUid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
 	if (ctx.sgMaskUid <= 0)
 		ctx.sgMaskUid = doc->CreateFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME, sizeof(unsigned int));
@@ -831,12 +867,12 @@ BOOL ImportFBXPlugin::ImportFile(int index, const wchar_t *filename, MQDocument 
 		for (size_t ni = 0; ni < scene->root_node->children.count; ni++)
 			ImportNode(ctx, scene->root_node->children.data[ni], 0);
 	}
-	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d edge_state_explicit=%d edge_state_derived=%d author_normal_meshes=%d author_marker_stored=%d",
+	FBXLog("imported_nodes=%d imported_meshes=%d docObjects=%d materials=%d uv_layers=%d textures=%d sg_islands=%d sg_faces=%d raw_mask_hits=%d raw_mask_misses=%d edge_state_explicit=%d edge_state_derived=%d author_normal_meshes=%d author_marker_stored=%d mask_fallback_meshes=%d",
 	       ctx.nodeCount, ctx.meshCount, doc->GetObjectCount(), (int)ctx.materials.size(),
 	       ctx.uvChannelCount, ctx.textureCount, ctx.sgIslandCount, ctx.sgFaceCount,
 	       ctx.rawMaskHitCount, ctx.rawMaskMissCount,
 	       ctx.edgeStateExplicitCount, ctx.edgeStateDerivedCount,
-	       ctx.authorNormalMeshCount, ctx.authorMarkerStored);
+	       ctx.authorNormalMeshCount, ctx.authorMarkerStored, ctx.maskFallbackMeshCount);
 	ufbx_free_scene(scene);
 	return ctx.meshCount > 0 ? TRUE : FALSE;
 }

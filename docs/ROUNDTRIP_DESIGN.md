@@ -102,7 +102,20 @@
 - 验证：`轮子另一种2` 三预设往返全部 **0 failures**（locked max 误差 1.33e-7）；`阿松大` 自动接管、`轮子6` 跳过、`UCtankSmooth` 保留作者法线、`轮子另一种2` 自动接管 行为不变。
 - 备注：`author_normals` 在“同一文档清空后重导”场景仍未能被 SG 读到（`extras` 记录），因此守卫同时用“无真实 mask”兜底；直接在空文档打开作者法线文件时 marker 正常（`UCtankSmooth` 日志）。后续可查 `ClearDocument` 后对象 userdata 的生命周期。
 
-### 2.8 多 smoothing 层读取顺序（Blender 5.3 实测）
+### 2.75 raw mask 压缩读取（v1.9.6 修复 v2.10 回归）
+
+- 根因：`LoadRawFbxSmoothing` 只认 `encoding == 0`；Max/Blender 大文件与 Export v2.10 都是 zlib `encoding=1` → 静默回退成布尔岛重编组（组号/重叠丢、ByEdge 变 explicit）。
+- 修复（Import v1.9.6）：miniz 解压 `encoding=1`；回退写 WARN + 对象 `sgmask_fallback=1`；日志 `mask_fallback_meshes`；`ImportFBX/check_import_log.py` 断言。
+- 验证：v2.10 轮子 `3/0, islands=0, derived=3`（修前 `0/3, 2961, explicit=3`）；Blender UCtank SG 大文件 `107/0, islands=0`（修前 `11/96, 58,965`）；轮子三预设往返 0 failures。
+- 仍限：raw 读取器不支持 FBX 7.5、不校验 mapping/Direct、只取第一个 ByPolygon；见 `docs/FBX_IO_SPEC.md`。
+
+### 2.8 选项/预设与规格（`docs/FBX_IO_SPEC.md`）
+
+- 用户确认：默认预设 = **通用/全通道（外观优先）**；Max 不单独做代码路径，而是选项预设；用户可微调/保存自定义。
+- 规格先行：源类型、导入/导出参数、预设表、目标端开关结果、回退/警告、验收矩阵、未验证项（Max M1/M2/M3、Max 实机）均已列入。
+- Max 2023 已定位：`D:\Autodesk\autodesk\3ds Max 2023`；batch 启动被 Autodesk 许可界面阻塞（`LICENSE_NOT_CHECKED_OUT`），需激活后做实机验证。
+
+### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 
 - `轮子另一种2.fbx`（ByEdge[0]+ByPolygon[1]，无 N）：sharp=14,237 = ByEdge 硬边数；custom 开关无影响 → **Blender 读第一层 ByEdge，忽略第二层 ByPolygon**。
 - `1test2.fbx`（同层序）：sharp=102,888；同样读 ByEdge。

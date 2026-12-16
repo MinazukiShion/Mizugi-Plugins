@@ -1,7 +1,12 @@
-ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.5
+ImportFBX — 水杉(Metasequoia 4)FBX 导入插件 v1.9.6
 ==================================================
 
 基于 ufbx（MIT，https://github.com/ufbx/ufbx）的静态 FBX 导入器。
+
+【v1.9.6 变更（2026-12-16）】
+- 原始 ByPolygon mask 读取支持 **zlib 压缩数组（encoding=1）**（miniz）；之前只认未压缩数组，Max/Blender 大文件以及我们 v2.10 压缩后的导出全部读不到，会静默回退成布尔岛重编组（组号/重叠丢失、ByEdge 变 explicit）。实测修复后：v2.10 轮子文件 `raw_mask_hits=3/misses=0, sg_islands=0`；Blender UCtank `Smoothing Groups` 大文件 `raw_mask_hits=107/misses=0, sg_islands=0`（修前 11/96、58,965 岛）。
+- 回退不再静默：读不到 raw 组时写 `WARN: raw ByPolygon masks unavailable...` 并给对象加 `sgmask_fallback=1` 标记（日志 `mask_fallback_meshes=N`）；后续 SG/选项可据此不把合成组当原始组。
+- 仍有限制：raw 读取器按 13 字节节点头解析，不支持 FBX 7.5；只读 `'i'` 数组、不校验 mapping/Direct；7.5/ASCII/其他映射仍走回退（会 WARN）。
 
 【v1.9.5 变更（2026-12-16）】
 - **共面软化配套（0.5°）**：比较 ByEdge 与 mask 推导结果时，相邻面二面角 < 0.5° 的共面边差异一律视为派生，不再判成显式覆盖（ExportFBXNative v2.9 会在这些边写 soft）。这样“平面三角化、不加平滑组”的文件重导后仍是 SG mask 权威、可继续改组；旧导出（共面 ByEdge=hard）也兼容。

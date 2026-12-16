@@ -8,6 +8,9 @@ cl /nologo /std:c++17 /EHsc /O2 /W3 /utf-8 /D "_WINDOWS" /LD ^
   /I "%SDK%" /I "%~dp0." ^
   "%~dp0ImportFBX.cpp" ^
   "%~dp0ufbx.c" ^
+  "%~dp0..\ExportFBXNative\third_party\miniz\miniz.c" ^
+  "%~dp0..\ExportFBXNative\third_party\miniz\miniz_tdef.c" ^
+  "%~dp0..\ExportFBXNative\third_party\miniz\miniz_tinfl.c" ^
   "%SDK%\MQPlugin.cpp" ^
   "%SDK%\MQInit.cpp" ^
   "%SDK%\MQBasePlugin.cpp" ^
