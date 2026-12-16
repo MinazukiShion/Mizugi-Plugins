@@ -1,5 +1,5 @@
 //---------------------------------------------------------------------------
-// ExportFBXNative for Metasequoia v2.13
+// ExportFBXNative for Metasequoia v2.14
 // Scene-aware FBX 7.4 binary exporter.
 // Implements mesh/object hierarchy, local transforms, per-face materials,
 // per-corner normals, all available UV channels, and edge indices.
@@ -352,9 +352,10 @@ static FBXExportOptions MakeFBXOptions(int index) {
 }
 
 // ---------------------------------------------------------------------------
-// Export options dialog + persisted last choices.
+// Export options dialog + persisted choices and named user presets.
 // Automation (our roundtrip host / regression scripts) sets
-// FBX_OPTIONS_SILENT=1 to skip the dialog and use the file-type preset.
+// FBX_OPTIONS_SILENT=1 to skip the dialog and use FBX_OPTIONS_TARGET / the
+// explicit file-type index.
 // ---------------------------------------------------------------------------
 static std::wstring ExportIniPath() {
     wchar_t appdata[MAX_PATH] = {0};
@@ -364,32 +365,72 @@ static std::wstring ExportIniPath() {
     CreateDirectoryW(dir.c_str(), NULL);
     return dir + L"\\fbx_export.ini";
 }
-static int ExportIniGet(const wchar_t *key, int def) {
+static int ExportIniGetSec(const wchar_t *sec, const wchar_t *key, int def) {
     std::wstring p = ExportIniPath();
     if (p.empty()) return def;
-    return (int)GetPrivateProfileIntW(L"export", key, def, p.c_str());
+    return (int)GetPrivateProfileIntW(sec, key, def, p.c_str());
 }
-static void ExportIniSet(const wchar_t *key, int value) {
+static void ExportIniSetSec(const wchar_t *sec, const wchar_t *key, int value) {
     std::wstring p = ExportIniPath();
     if (p.empty()) return;
     std::wstring v = std::to_wstring(value);
-    WritePrivateProfileStringW(L"export", key, v.c_str(), p.c_str());
+    WritePrivateProfileStringW(sec, key, v.c_str(), p.c_str());
+}
+static std::vector<std::wstring> ListExportPresets() {
+    std::vector<std::wstring> names;
+    std::wstring p = ExportIniPath();
+    if (p.empty()) return names;
+    wchar_t buf[8192] = {0};
+    DWORD n = GetPrivateProfileSectionNamesW(buf, 8191, p.c_str());
+    if (n == 0) return names;
+    for (wchar_t *q = buf; *q; q += wcslen(q) + 1) {
+        if (wcsncmp(q, L"preset:", 7) == 0) names.push_back(std::wstring(q + 7));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+static std::wstring PresetSection(const std::wstring &name) { return L"preset:" + name; }
+static void LoadExportPreset(const std::wstring &name, FBXExportOptions &out) {
+    std::wstring sec = PresetSection(name);
+    int target = ExportIniGetSec(sec.c_str(), L"target", 0);
+    if (target < 0 || target > 3) target = 0;
+    out = MakeFBXOptions(target);
+    out.writeNormals = ExportIniGetSec(sec.c_str(), L"normals", out.writeNormals ? 1 : 0) != 0;
+    out.writeByEdge = ExportIniGetSec(sec.c_str(), L"byedge", out.writeByEdge ? 1 : 0) != 0;
+    out.writeByPolygon = ExportIniGetSec(sec.c_str(), L"bypoly", out.writeByPolygon ? 1 : 0) != 0;
+    out.edgeFirst = ExportIniGetSec(sec.c_str(), L"edgefirst", out.edgeFirst ? 1 : 0) != 0;
+}
+static void SaveExportPreset(const std::wstring &name, const FBXExportOptions &o) {
+    std::wstring sec = PresetSection(name);
+    ExportIniSetSec(sec.c_str(), L"target", (int)o.preset);
+    ExportIniSetSec(sec.c_str(), L"normals", o.writeNormals ? 1 : 0);
+    ExportIniSetSec(sec.c_str(), L"byedge", o.writeByEdge ? 1 : 0);
+    ExportIniSetSec(sec.c_str(), L"bypoly", o.writeByPolygon ? 1 : 0);
+    ExportIniSetSec(sec.c_str(), L"edgefirst", o.edgeFirst ? 1 : 0);
+}
+static void DeleteExportPreset(const std::wstring &name) {
+    std::wstring p = ExportIniPath();
+    if (p.empty()) return;
+    std::wstring sec = PresetSection(name);
+    WritePrivateProfileStringW(sec.c_str(), NULL, NULL, p.c_str());
 }
 
 class FBXExportDialog : public MQDialog {
 public:
     MQComboBox *target;
     MQCheckBox *normals, *byedge, *bypoly, *edgefirst;
+    bool loading;
     FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &init);
     BOOL OnTargetChanged(MQWidgetBase *, MQDocument);
 };
 
 FBXExportDialog::FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &init) : MQDialog(parent) {
+    loading = true;
     SetTitle(L"FBX 导出选项");
     MQFrame *root = CreateVerticalFrame(this);
-    MQFrame *row = CreateHorizontalFrame(root);
-    CreateLabel(row, L"目标预设：");
-    target = CreateComboBox(row);
+    MQFrame *row1 = CreateHorizontalFrame(root);
+    CreateLabel(row1, L"目标预设：");
+    target = CreateComboBox(row1);
     target->AddItem(L"通用 / 全通道（外观优先）");
     target->AddItem(L"Max 平滑组");
     target->AddItem(L"锁定外观");
@@ -404,7 +445,7 @@ FBXExportDialog::FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &i
     MQFrame *rowB = CreateHorizontalFrame(root);
     bypoly = CreateCheckBox(rowB, L"写 ByPolygon");
     bypoly->SetChecked(init.writeByPolygon);
-    edgefirst = CreateCheckBox(rowB, L"ByEdge 放第一层");
+    edgefirst = CreateCheckBox(rowB, L"ByEdge 第一层");
     edgefirst->SetChecked(init.edgeFirst);
     CreateLabel(root, L"Max SG 开只读第一层：ByPolygon 第一→组；ByEdge 第一→无组。");
     MQFrame *btns = CreateHorizontalFrame(root);
@@ -414,9 +455,11 @@ FBXExportDialog::FBXExportDialog(MQWindowBase &parent, const FBXExportOptions &i
     MQButton *cancel = CreateButton(btns, L"取消");
     cancel->SetCancel(true);
     cancel->SetModalResult(MQDialog::DIALOG_CANCEL);
+    loading = false;
 }
 
 BOOL FBXExportDialog::OnTargetChanged(MQWidgetBase *, MQDocument) {
+    if (loading) return TRUE;
     FBXExportOptions o = MakeFBXOptions(target->GetCurrentIndex());
     normals->SetChecked(o.writeNormals);
     byedge->SetChecked(o.writeByEdge);
@@ -427,15 +470,27 @@ BOOL FBXExportDialog::OnTargetChanged(MQWidgetBase *, MQDocument) {
 
 static bool ResolveExportOptions(int index, FBXExportOptions &out) {
     if (index < 0 || index >= 4) index = 0;
-    out = MakeFBXOptions(index);
-    if (getenv("FBX_OPTIONS_SILENT") != NULL) return true;
-    if (ExportIniGet(L"target", -1) == index) {
-        out.writeNormals = ExportIniGet(L"normals", out.writeNormals ? 1 : 0) != 0;
-        out.writeByEdge = ExportIniGet(L"byedge", out.writeByEdge ? 1 : 0) != 0;
-        out.writeByPolygon = ExportIniGet(L"bypoly", out.writeByPolygon ? 1 : 0) != 0;
-        out.edgeFirst = ExportIniGet(L"edgefirst", out.edgeFirst ? 1 : 0) != 0;
-        out.preset = (FBXPreset)index;
+    // Read the process environment via Win32: host plugins may set it with
+    // SetEnvironmentVariableA, which is not guaranteed to be visible to
+    // getenv() across DLL CRTs.
+    char silentBuf[8] = {0};
+    bool silent = GetEnvironmentVariableA("FBX_OPTIONS_SILENT", silentBuf, sizeof(silentBuf)) > 0 && silentBuf[0] != 0;
+    char targetBuf[16] = {0};
+    bool hasTarget = GetEnvironmentVariableA("FBX_OPTIONS_TARGET", targetBuf, sizeof(targetBuf)) > 0 && targetBuf[0] != 0;
+    if (silent) {
+        int t = index;
+        if (index == 0 && hasTarget) t = atoi(targetBuf);
+        if (t < 0 || t > 3) t = 0;
+        out = MakeFBXOptions(t);
+        return true;
     }
+    int savedTarget = ExportIniGetSec(L"export", L"target", index);
+    if (savedTarget < 0 || savedTarget > 3) savedTarget = 0;
+    out = MakeFBXOptions(savedTarget);
+    out.writeNormals = ExportIniGetSec(L"export", L"normals", out.writeNormals ? 1 : 0) != 0;
+    out.writeByEdge = ExportIniGetSec(L"export", L"byedge", out.writeByEdge ? 1 : 0) != 0;
+    out.writeByPolygon = ExportIniGetSec(L"export", L"bypoly", out.writeByPolygon ? 1 : 0) != 0;
+    out.edgeFirst = ExportIniGetSec(L"export", L"edgefirst", out.edgeFirst ? 1 : 0) != 0;
     MQWindow mainwin = MQWindow::GetMainWindow();
     FBXExportDialog dlg(mainwin, out);
     if (dlg.Execute() != MQDialog::DIALOG_OK) return false;
@@ -445,11 +500,11 @@ static bool ResolveExportOptions(int index, FBXExportOptions &out) {
     sel.writeByPolygon = dlg.bypoly->GetChecked();
     sel.edgeFirst = dlg.edgefirst->GetChecked();
     out = sel;
-    ExportIniSet(L"target", (int)out.preset);
-    ExportIniSet(L"normals", out.writeNormals ? 1 : 0);
-    ExportIniSet(L"byedge", out.writeByEdge ? 1 : 0);
-    ExportIniSet(L"bypoly", out.writeByPolygon ? 1 : 0);
-    ExportIniSet(L"edgefirst", out.edgeFirst ? 1 : 0);
+    ExportIniSetSec(L"export", L"target", (int)out.preset);
+    ExportIniSetSec(L"export", L"normals", out.writeNormals ? 1 : 0);
+    ExportIniSetSec(L"export", L"byedge", out.writeByEdge ? 1 : 0);
+    ExportIniSetSec(L"export", L"bypoly", out.writeByPolygon ? 1 : 0);
+    ExportIniSetSec(L"export", L"edgefirst", out.edgeFirst ? 1 : 0);
     return true;
 }
 
@@ -851,25 +906,26 @@ static void WriteMaterial(FbxWriter &w,const MaterialData &md){
 }
 
 static const char *ExportFileTypeName(int index){
-    static std::string names[4];
-    static const wchar_t *labels[4]={L"FBX 通用 / 全通道（外观优先）",L"FBX Max 平滑组",L"FBX 锁定外观",L"FBX Blender 可编辑"};
-    if(index<0||index>=4)return NULL;
+    // One FBX entry; target preset is chosen in the export options dialog.
+    static std::string names[1];
+    static const wchar_t *labels[1]={L"FBX"};
+    if(index!=0)return NULL;
     if(names[index].empty()){
         int length=WideCharToMultiByte(CP_ACP,0,labels[index],-1,NULL,0,NULL,NULL);
         if(length<=1)return "FBX";
-        names[index].resize((size_t)length);
-        WideCharToMultiByte(CP_ACP,0,labels[index],-1,&names[index][0],length,NULL,NULL);
-        names[index].resize((size_t)length-1);
+        names[0].resize((size_t)length);
+        WideCharToMultiByte(CP_ACP,0,labels[0],-1,&names[0][0],length,NULL,NULL);
+        names[0].resize((size_t)length-1);
     }
-    return names[index].c_str();
+    return names[0].c_str();
 }
 
 class ExportFBXNativePlugin : public MQExportPlugin {
 public:
     virtual void GetPlugInID(DWORD *Product,DWORD *ID){*Product=0x4642584E;*ID=0x59D21C4B;}
-    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.13 (Universal / MaxSG / Locked / Blender Editable)";}
+    virtual const char *GetPlugInName(void){return "FBX Export (native) v2.14 (Universal / MaxSG / Locked / Blender Editable)";}
     virtual const char *EnumFileType(int i){return ExportFileTypeName(i);}
-    virtual const char *EnumFileExt(int i){return i>=0&&i<4?"fbx":NULL;}
+    virtual const char *EnumFileExt(int i){return i==0?"fbx":NULL;}
     virtual BOOL ExportFile(int index,const wchar_t *filename,MQDocument doc){FBXExportOptions options;if(!ResolveExportOptions(index,options))return FALSE;return WriteFBX(filename,doc,options)?TRUE:FALSE;}
 private:
     bool WriteFBX(const wchar_t *path,MQDocument doc,const FBXExportOptions &options);
@@ -949,14 +1005,14 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     SYSTEMTIME now;GetSystemTime(&now);
     w.Begin("FBXHeaderExtension");w.Begin("FBXHeaderVersion");w.PropI32(1003);w.End();w.Begin("FBXVersion");w.PropI32(7400);w.End();w.Begin("EncryptionType");w.PropI32(0);w.End();
     w.Begin("CreationTimeStamp");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Year");w.PropI32(now.wYear);w.End();w.Begin("Month");w.PropI32(now.wMonth);w.End();w.Begin("Day");w.PropI32(now.wDay);w.End();w.Begin("Hour");w.PropI32(now.wHour);w.End();w.Begin("Minute");w.PropI32(now.wMinute);w.End();w.Begin("Second");w.PropI32(now.wSecond);w.End();w.Begin("Millisecond");w.PropI32(now.wMilliseconds);w.End();w.End(true);
-    w.Begin("Creator");w.PropStr("ExportFBXNative v2.13");w.End();w.End(true);
+    w.Begin("Creator");w.PropStr("ExportFBXNative v2.14");w.End();w.End(true);
     // Max 2023's FBX SDK rejects a FileId / CreationTime pair that it does
     // not consider consistent (importFile=false, 0 objects, no error). Use a
     // known-accepted pair (from Blender 5.3's FBX export, which Max imports);
     // the values are opaque metadata and have no effect on geometry/layers.
     unsigned char fid[16]={0x28,0xb3,0x2a,0xeb,0xb6,0x24,0xcc,0xc2,0xbf,0xc8,0xb0,0x2a,0xa9,0x2b,0xfc,0xf1};std::vector<unsigned char> fidv(fid,fid+16);
     char ct[64];strcpy(ct,"1970-01-01 10:00:00:000");
-    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.13");w.End();
+    w.Begin("FileId");w.PropRaw(fidv);w.End();w.Begin("CreationTime");w.PropStr(ct);w.End();w.Begin("Creator");w.PropStr("ExportFBXNative v2.14");w.End();
     w.Begin("GlobalSettings");w.Begin("Version");w.PropI32(1000);w.End();w.Begin("Properties70");
     PInt(w,"UpAxis",1);PInt(w,"UpAxisSign",1);PInt(w,"FrontAxis",2);PInt(w,"FrontAxisSign",1);PInt(w,"CoordAxis",0);PInt(w,"CoordAxisSign",1);PInt(w,"OriginalUpAxis",-1);PInt(w,"OriginalUpAxisSign",1);
     PScalar(w,"UnitScaleFactor","double","Number","",100.0);PScalar(w,"OriginalUnitScaleFactor","double","Number","",100.0);
@@ -1037,7 +1093,7 @@ bool ExportFBXNativePlugin::WriteFBX(const wchar_t *path,MQDocument doc,const FB
     }
     if(!w.Good()||!w.Flush()){w.Abort();DeleteFileW(path);log.Line(L"ERROR: FBX binary serialization failed (node/array/offset validation)");return false;}
     bool closed=w.Close();if(!closed){DeleteFileW(path);log.Line(L"ERROR: footer or file close failed");return false;}
-    log.Line(L"ExportFBXNative v2.13: SUCCESS");
+    log.Line(L"ExportFBXNative v2.14: SUCCESS");
     log.Line(L"Objects: source_slots=%d exported_visible=%d skipped_invisible=%d null_slots=%d mesh=%d null_nodes=%d frozen_virtual_meshes=%d",objectCount,(int)objects.size(),skippedInvisible,nullObjectSlots,geometryCount,nullCount,frozenCount);
     log.Line(L"Geometry: polygons=%llu polygon_vertices=%llu UV_sets=%llu materials=%d",(unsigned long long)polygonTotal,(unsigned long long)cornerTotal,(unsigned long long)uvSetTotal,(int)materials.size());
     log.Line(L"Arrays: compressed=%llu raw=%llu raw_bytes=%.2f MB stored_bytes=%.2f MB (FBX array zlib encoding=1)",(unsigned long long)w.ArrayCompressedCount(),(unsigned long long)w.ArrayUncompressedCount(),(double)w.ArrayRawBytes()/1048576.0,(double)w.ArrayStoredBytes()/1048576.0);
