@@ -1,6 +1,11 @@
 SmoothingGroup — 水杉(Metasequoia 4)平滑组插件 v3.16
 =====================================================
 
+【v3.17 变更（2026-12-16）】
+- **按对象 auto-adopt**：混合文档（如 5Cockpit2：78 mask + 19 作者法线）不再整份跳过；只对“有真实 mask 且无 author_normals”的对象自动接管，作者法线对象保持不动（日志 `auto-adopt SG preview per-object (eligible=69 authored=19 nomask=9 fixed=1)`）。
+- **法线权重模式**：SG 面板新增 `Weight` 下拉：Uniform（默认）/ Angle / Area；预览/OBJ 导出/自动接管法线按所选权重平均（默认 Uniform 与旧行为一致）。
+- 说明：Weight 交互未做自动点击验证；默认 Uniform 下行为不变。
+
 【SmoothingGroup IO v1.6（2026-12-16）】
 - MQX 持久化新增两个来源标记：
   - `AuthorNormals`（对象 userdata `author_normals`）：保存作者法线标记，重开后 SG 不再把它当“可自动接管”的派生法线；

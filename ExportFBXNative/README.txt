@@ -1,7 +1,13 @@
-ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.14
+ExportFBXNative — 水杉(Metasequoia 4)FBX 导出插件 v2.15
 ==========================================================
 
 不依赖 FBX SDK 的 FBX 7.4 二进制导出器。
+
+【v2.15 变更（2026-12-16）— Face 0/1 自动编码（flat 面）】
+- 对“只有 0/1 mask、且没有显式边覆盖”的对象，自动只写 **ByPolygon 0/1**（去掉冗余的 ByEdge）：Max 读 0=flat/1=组1；Blender 读 `sharp_face`（flat 面不再被编码成“所有边硬”）；MQ 原始 mask 仍是 0/1，可往返。
+- 多组/显式边对象不变；Blender 可编辑预设里这些对象从 ByEdge-first 变为 ByPolygon-first（flat 面零锐边）。
+- 实测 5Cockpit2：78 个 mask 对象中 13 个命中 Face 0/1，universal ByEdge 网格 78→65、大小 7,642,204→7,635,692 B；MaxSG/锁定不变；UCtank（N-only）0 个；轮子无命中。
+- 说明：ByPolygon 0/1 的 Blender 逐面 flat/smooth 实测未单列（待 Blender 探针复核）。
 
 【v2.14 变更（2026-12-16）— 单一 FBX 类型 + 目标预设下拉】
 - 文件类型只保留一个 **FBX**；导出对话框用 **目标预设** 下拉选择：通用/全通道（外观优先）、Max 平滑组、锁定外观、Blender 可编辑，再微调 Normals/ByEdge/ByPolygon/ByEdge 第一层。

@@ -131,7 +131,11 @@
 - **法线往返/M3**：Max SG off 导入→导出，`locked/universal/maxsg` 及 Max M1/M2 逐角法线 **max 0.0000°**；`max_M3_custom.fbx` 导入 MQ → `author_normal_meshes=3`、`edge_state_derived=3`。obj3 面/顶点序被 Max 重排但法线逐角一致。
 - **SGIO v1.6 来源持久化**：`author_normals`/`sgmask_fallback` 写入 MQX，**实机保存→重开验证 OK**（用户确认）。
 - **官方对齐（v2.14/v1.9.9）**：官方 FBX/OBJ 导入导出为“选项 + 内置预设下拉 + 恢复默认”，无命名预设管理器；本插件已对齐并移除保存/删除预设行，详见 `docs/OFFICIAL_IO_REFERENCE.md`。
-- 仍待：Max SG 开时法线外观核对、flat 面/权重/按对象 auto-adopt、1test2/5Cockpit2 导出大小实测、清理测试件。
+- **v2.15 Face 0/1**：仅 0/1 mask 且无显式边的对象只写 ByPolygon 0/1（5Cockpit2 13/78 命中；universal 大小略降；UCtank N-only 0 命中）。
+- **SG v3.17**：按对象 auto-adopt（5Cockpit2 eligible=69 authored=19 nomask=9）；Weight 下拉 Uniform/Angle/Area（默认 Uniform）。
+- **实测大小（v2.15）**：1test2 9.66–9.77MB、5Cockpit2 7.52–7.64MB，导出 1.4–1.8s（详见 `EXPORT_SIZE_ANALYSIS.md`）。
+- **清理**：v270 host 构建修复并 DONE 0；一次性宿主（DialogHost/PersistHost/SizeProbeHost/SingleObjectHost）与旧 ExportFBX270Test 已移除；生成的大 FBX 已清；保留轮子/UCtank 回归宿主。
+- 仍待：N_derived/custom 旋转策略；Face 0/1 的 Blender 逐面复核；Weights UI 实点验证。
 
 ### 2.85 多 smoothing 层读取顺序（Blender 5.3 实测）
 

@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------
 //
-//   SmoothingGroup for Metasequoia  v3.16
+//   SmoothingGroup for Metasequoia  v3.17
 //
 //     3ds Max style smoothing groups (per Autodesk official docs):
 //       - 32 numbered buttons grid; click assigns selected faces to the group
@@ -157,6 +157,7 @@ public:
 	int m_UserDataID;
 	MQDocument m_UserDataDoc = NULL;
 	float m_Angle;
+	int m_WeightMode = 0; // 0=uniform, 1=angle, 2=area
 	int m_PreviewMode = -1;  // -1 = 原生，其余见 SG_NORMAL_*
 	bool m_ColorEnabled = false;
 	bool m_Active = false;
@@ -264,6 +265,8 @@ struct ObjInfo {
 	std::map<unsigned long long, std::vector< std::pair<int,int> > > edgeFaces;
 	std::map<unsigned long long, bool> edgeSharp;
 	bool explicitEdges = false;
+	std::vector<float> farea;
+	std::vector<std::vector<float> > fangle;
 };
 
 static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info, int edgeUid = -1)
@@ -278,6 +281,34 @@ static void AnalyzeObject(MQObject obj, int uid, ObjInfo& info, int edgeUid = -1
 		info.fverts[fi].resize(nv);
 		obj->GetFacePointArray(fi, info.fverts[fi].data());
 		FaceNormal(obj, fi, info.fverts[fi], info.fnorm[fi].data());
+		// Area and corner-angle weights (for optional angle/area normal averaging).
+		{
+			float area = 0.0f;
+			for (int k = 1; k + 1 < nv; k++){
+				MQPoint p0 = obj->GetVertex(info.fverts[fi][0]);
+				MQPoint pk = obj->GetVertex(info.fverts[fi][k]);
+				MQPoint pk1 = obj->GetVertex(info.fverts[fi][k+1]);
+				float ux = pk.x-p0.x, uy = pk.y-p0.y, uz = pk.z-p0.z;
+				float vx = pk1.x-p0.x, vy = pk1.y-p0.y, vz = pk1.z-p0.z;
+				float cx = uy*vz-uz*vy, cy = uz*vx-ux*vz, cz = ux*vy-uy*vx;
+				area += 0.5f * sqrtf(cx*cx + cy*cy + cz*cz);
+			}
+			info.farea[fi] = area;
+			info.fangle[fi].assign((size_t)nv, 1.0f);
+			for (int i = 0; i < nv; i++){
+				MQPoint pv = obj->GetVertex(info.fverts[fi][i]);
+				MQPoint pa = obj->GetVertex(info.fverts[fi][(i+nv-1)%nv]);
+				MQPoint pb = obj->GetVertex(info.fverts[fi][(i+1)%nv]);
+				float ux = pa.x-pv.x, uy = pa.y-pv.y, uz = pa.z-pv.z;
+				float vx = pb.x-pv.x, vy = pb.y-pv.y, vz = pb.z-pv.z;
+				float lu = sqrtf(ux*ux+uy*uy+uz*uz), lv = sqrtf(vx*vx+vy*vy+vz*vz);
+				float c = (lu > 1e-12f && lv > 1e-12f) ? (ux*vx+uy*vy+uz*vz)/(lu*lv) : 1.0f;
+				if (c > 1.0f) c = 1.0f; if (c < -1.0f) c = -1.0f;
+				float a = acosf(c);
+				if (a < 1e-4f) a = 1e-4f;
+				info.fangle[fi][i] = a;
+			}
+		}
 		if (uid > 0 && obj->GetFaceUserData(uid, fi, &info.fmask[fi])) info.hasSGData = true;
 		for (int i = 0; i < nv; i++){
 			int a = info.fverts[fi][i], b = info.fverts[fi][(i + 1) % nv];
@@ -339,7 +370,7 @@ static bool SmoothPair(const ObjInfo& info, int f1, int f2, int vertex, int mode
 	return mode != SG_NORMAL_BOTH || d >= cosT;
 }
 
-static std::vector<MQPoint> ComputeCornerNormals(const ObjInfo& info, int mode, float cosT)
+static std::vector<MQPoint> ComputeCornerNormals(const ObjInfo& info, int mode, float cosT, int weightMode = 0)
 {
 	int nf = (int)info.fverts.size();
 	std::vector<int> offsets(nf + 1, 0);
@@ -363,9 +394,19 @@ static std::vector<MQPoint> ComputeCornerNormals(const ObjInfo& info, int mode, 
 			visited[fi] = ++visitToken;
 			while (!stack.empty()){
 				int f = stack.back(); stack.pop_back();
-				acc[0] += info.fnorm[f][0];
-				acc[1] += info.fnorm[f][1];
-				acc[2] += info.fnorm[f][2];
+				float w = 1.0f;
+				if (weightMode == 1 || weightMode == 2){
+					int ci = 0, fnv = (int)info.fverts[f].size();
+					for (; ci < fnv; ++ci) if (info.fverts[f][ci] == vertex) break;
+					if (ci < fnv){
+						if (weightMode == 1 && ci < (int)info.fangle[f].size()) w = info.fangle[f][ci];
+						else if (weightMode == 2 && f < (int)info.farea.size()) w = info.farea[f];
+					}
+					if (w < 1e-6f) w = 1e-6f;
+				}
+				acc[0] += w * info.fnorm[f][0];
+				acc[1] += w * info.fnorm[f][1];
+				acc[2] += w * info.fnorm[f][2];
 				for (int f2 : candidates){
 					if (visited[f2] == visitToken) continue;
 					unsigned long long sharedKey = 0;
@@ -520,6 +561,15 @@ public:
 		m_ExportMode->SetCurrentIndex(SG_NORMAL_SG);
 		m_BtnExport = CreateButton(row7, L"导出 OBJ");
 
+		MQFrame *rowW = CreateHorizontalFrame(frame);
+		CreateLabel(rowW, L"Weight");
+		m_WeightModeCombo = CreateComboBox(rowW);
+		m_WeightModeCombo->AddItem(L"Uniform");
+		m_WeightModeCombo->AddItem(L"Angle");
+		m_WeightModeCombo->AddItem(L"Area");
+		m_WeightModeCombo->SetCurrentIndex(0);
+		m_WeightModeCombo->AddChangedEvent(this, &SGWindow::OnWeightChanged);
+
 		m_BtnSelect->AddClickEvent(this, &SGWindow::OnSelect);
 		m_BtnClearSel->AddClickEvent(this, &SGWindow::OnClearSel);
 		m_BtnClearAll->AddClickEvent(this, &SGWindow::OnClearAll);
@@ -544,6 +594,7 @@ public:
 	int m_CurrentGroup = 1;
 	MQSpinBox *m_AngleSpin;
 	MQComboBox *m_ExportMode;
+	MQComboBox *m_WeightModeCombo;
 	MQButton *m_BtnSelect, *m_BtnClearSel, *m_BtnClearAll, *m_BtnAuto, *m_BtnAutoSel;
 	MQButton *m_BtnColor, *m_BtnUncolor;
 	MQButton *m_BtnNrmBuiltin, *m_BtnNrmSG, *m_BtnNrmBoth, *m_BtnNrmExplicit, *m_BtnExport;
@@ -604,6 +655,17 @@ public:
 	BOOL OnNrmBoth(MQWidgetBase *s, MQDocument doc)    { m_Plugin->m_PreviewMode = SG_NORMAL_BOTH; m_Plugin->m_PreviewAutoAdopted = false; m_Plugin->CreasePreview(doc, SG_NORMAL_BOTH, m_Plugin->m_Angle);    return TRUE; }
 	BOOL OnNrmExplicit(MQWidgetBase *s, MQDocument doc){ m_Plugin->m_PreviewMode = SG_NORMAL_EXPLICIT; m_Plugin->m_PreviewAutoAdopted = false; m_Plugin->CreasePreview(doc, SG_NORMAL_EXPLICIT, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnExport(MQWidgetBase *s, MQDocument doc)     { m_Plugin->ExportOBJ(doc, m_ExportMode->GetCurrentIndex(), m_Plugin->m_Angle); return TRUE; }
+	BOOL OnWeightChanged(MQWidgetBase *s, MQDocument doc){
+		m_Plugin->m_WeightMode = m_WeightModeCombo->GetCurrentIndex();
+		if (m_Plugin->m_PreviewMode > SG_NORMAL_BUILTIN){
+			m_Plugin->m_PreviewAutoAdopted = false;
+			m_Plugin->m_PreviewDirty = true;
+			m_Plugin->m_PreviewAllObjects = true;
+			m_Plugin->m_PreviewObjectUID = 0;
+			m_Plugin->CreasePreview(doc, m_Plugin->m_PreviewMode, m_Plugin->m_Angle);
+		}
+		return TRUE;
+	}
 	BOOL OnSharpSel(MQWidgetBase *s, MQDocument doc)   { m_Plugin->SelectSharpEdges(doc, false, m_Plugin->m_Angle); return TRUE; }
 	BOOL OnCreaseSet(MQWidgetBase *s, MQDocument doc)  { m_Plugin->SetCreaseSelected(doc, true); return TRUE; }
 	BOOL OnCreaseClr(MQWidgetBase *s, MQDocument doc)  { m_Plugin->SetCreaseSelected(doc, false); return TRUE; }
@@ -621,6 +683,7 @@ SmoothingGroupPlugin::SmoothingGroupPlugin()
 {
 	m_UserDataID = -1;
 	m_Angle = 45.0f;
+	m_WeightMode = 0;
 	m_Window = NULL;
 	m_HoverObject = m_HoverFace = -1;
 	m_DragObject = m_DragFace = -1;
@@ -636,7 +699,7 @@ void SmoothingGroupPlugin::GetPlugInID(DWORD *Product, DWORD *ID)
 
 const char *SmoothingGroupPlugin::GetPlugInName(void)
 {
-	return "Smoothing Group v3.16";
+	return "Smoothing Group v3.17";
 }
 
 const wchar_t *SmoothingGroupPlugin::EnumString(void)
@@ -803,6 +866,43 @@ void SmoothingGroupPlugin::MarkPreviewDirty(MQDocument doc, bool wholeScene)
 static bool DocumentHasSGMasks(MQDocument doc);
 static bool DocumentHasAuthorNormals(MQDocument doc);
 
+// Per-object eligibility for auto-adopt: objects that carry real SG masks and
+// are not marked as authored normals. Mixed documents (e.g. 5Cockpit2: masks
+// + authored objects) adopt only the mask objects; authored ones stay intact.
+static bool ObjectHasSGMaskData(MQObject obj, int uid)
+{
+	if (obj == NULL || uid <= 0) return false;
+	int nf = obj->GetFaceCount();
+	for (int fi = 0; fi < nf; ++fi){
+		unsigned int mask = 0;
+		if (obj->GetFaceUserData(uid, fi, &mask) && mask) return true;
+	}
+	return false;
+}
+static bool ObjectHasAuthorMarker(MQObject obj, int auid)
+{
+	if (obj == NULL || auid <= 0) return false;
+	char enabled = 0;
+	return obj->GetUserData(auid, &enabled) && enabled;
+}
+static void BuildAutoObjectFilter(MQDocument doc, std::vector<char> &filter, int &eligible, int &authored, int &nomask)
+{
+	filter.assign((size_t)doc->GetObjectCount(), 0);
+	eligible = authored = nomask = 0;
+	int fuid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
+	int auid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
+	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
+		MQObject obj = doc->GetObject(oi);
+		if (obj == NULL || obj->GetFaceCount() <= 0) continue;
+		bool hasMask = ObjectHasSGMaskData(obj, fuid);
+		bool authoredObj = ObjectHasAuthorMarker(obj, auid);
+		if (authoredObj){ ++authored; continue; }
+		if (!hasMask){ ++nomask; continue; }
+		filter[(size_t)oi] = 1;
+		++eligible;
+	}
+}
+
 void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 {
 	if (doc == NULL || !m_PreviewDirty || m_InternalEdit) return;
@@ -810,23 +910,30 @@ void SmoothingGroupPlugin::FlushPreview(MQDocument doc)
 	// for. If the current content carries authored normals (e.g. a Locked /
 	// Max-default file imported into a document where SG preview was already
 	// active), do not overwrite them; the user can still press a preview mode.
-	if (m_PreviewAutoAdopted && (DocumentHasAuthorNormals(doc) || !DocumentHasSGMasks(doc))){
-		m_PreviewDirty = false;
-		m_PreviewAllObjects = false;
-		m_PreviewObjectUID = 0;
-		SGLog("auto preview skipped: current document has no SG masks or has authored normals");
-		return;
-	}
-
+	std::vector<char> autoObjs;
 	std::vector<char> onlyObjs;
 	const std::vector<char> *filter = NULL;
+	if (m_PreviewAutoAdopted){
+		int eligible = 0, authored = 0, nomask = 0;
+		BuildAutoObjectFilter(doc, autoObjs, eligible, authored, nomask);
+		if (eligible == 0){
+			m_PreviewDirty = false;
+			m_PreviewAllObjects = false;
+			m_PreviewObjectUID = 0;
+			SGLog("auto preview skipped: no eligible SG mask objects (authored=%d nomask=%d)", authored, nomask);
+			return;
+		}
+		SGLog("auto preview per-object: eligible=%d authored=%d nomask=%d", eligible, authored, nomask);
+		filter = &autoObjs;
+	}
 	if (!m_PreviewAllObjects && m_PreviewObjectUID != 0){
 		onlyObjs.resize((size_t)doc->GetObjectCount(), 0);
 		for (int oi = 0; oi < doc->GetObjectCount(); oi++){
 			MQObject obj = doc->GetObject(oi);
 			if (obj != NULL && obj->GetUniqueID() == m_PreviewObjectUID){
 				onlyObjs[(size_t)oi] = 1;
-				filter = &onlyObjs;
+				if (filter){ for (size_t k = 0; k < autoObjs.size(); ++k) if (!onlyObjs[k]) autoObjs[k] = 0; }
+				else filter = &onlyObjs;
 				break;
 			}
 		}
@@ -1442,12 +1549,21 @@ bool SmoothingGroupPlugin::RestorePreviewNormals(MQDocument doc, bool clearAllWh
 
 void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDeg, const std::vector<char>* onlyObjs, bool redraw)
 {
-	// Auto-adopted preview must never overwrite authored normals of a new
-	// document content (e.g. Locked/Max file imported while preview active).
-	// Explicit user preview choices clear m_PreviewAutoAdopted.
-	if (m_PreviewAutoAdopted && (DocumentHasAuthorNormals(doc) || !DocumentHasSGMasks(doc))){
-		SGLog("auto preview skipped (CreasePreview): no SG masks or authored normals in current document");
-		return;
+	// Auto-adopted preview only touches eligible objects (real masks, no author
+	// marker); authored/maskless objects are left untouched. Explicit user
+	// preview choices clear m_PreviewAutoAdopted and apply as requested.
+	std::vector<char> autoObjs;
+	if (m_PreviewAutoAdopted){
+		int eligible = 0, authored = 0, nomask = 0;
+		BuildAutoObjectFilter(doc, autoObjs, eligible, authored, nomask);
+		if (eligible == 0){
+			SGLog("auto preview skipped (CreasePreview): no eligible SG mask objects (authored=%d nomask=%d)", authored, nomask);
+			return;
+		}
+		if (onlyObjs){
+			for (size_t k = 0; k < autoObjs.size(); ++k) if (k >= onlyObjs->size() || !(*onlyObjs)[k]) autoObjs[k] = 0;
+		}
+		onlyObjs = &autoObjs;
 	}
 	DWORD t0 = GetTickCount();
 	bool previousInternalEdit = m_InternalEdit;
@@ -1484,7 +1600,7 @@ void SmoothingGroupPlugin::CreasePreview(MQDocument doc, int mode, float angleDe
 		if (nf == 0) continue;
 
 		// SG/BOTH：写固定法线做组效果预览
-		std::vector<MQPoint> cornerNormals = ComputeCornerNormals(info, mode, cosT);
+		std::vector<MQPoint> cornerNormals = ComputeCornerNormals(info, mode, cosT, m_WeightMode);
 		int normalIndex = 0;
 		for (int fi = 0; fi < nf; fi++){
 			int nvf = (int)info.fverts[fi].size();
@@ -1563,7 +1679,7 @@ bool SmoothingGroupPlugin::WriteOBJ(MQDocument doc, int mode, float angleDeg, co
 			for (int fi = 0; fi < nf; ++fi)
 				for (int ci = 0; ci < (int)info.fverts[fi].size(); ++ci)
 					cornerNormals.push_back(nativeNormals.Get(fi, ci));
-		}else cornerNormals = ComputeCornerNormals(info, mode, cosT);
+		}else cornerNormals = ComputeCornerNormals(info, mode, cosT, m_WeightMode);
 		for (size_t i = 0; i < cornerNormals.size(); i++){
 			const MQPoint &n = cornerNormals[i];
 			fprintf(fp, "vn %.6f %.6f %.6f\n", n.x, n.y, n.z);
@@ -1992,21 +2108,23 @@ static bool DocumentHasAuthorNormals(MQDocument doc)
 // to avoid silently replacing a saved normal set that does not correspond to
 // the current masks. A tiny fraction (<=1% of FIX corners beyond 2 degrees) is
 // tolerated for numeric/weighting differences.
-static bool FixedNormalsMatchPreview(MQDocument doc, int mode, float angleDeg)
+static bool FixedNormalsMatchPreview(MQDocument doc, int mode, float angleDeg, int weightMode = 0)
 {
 	if (doc == NULL || mode <= SG_NORMAL_BUILTIN) return true;
 	int uid = doc->FindFaceUserData(SG_PRODUCT, SG_PLUGIN, SG_UDATA_NAME);
 	if (uid <= 0) return false;
 	int edgeUid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_EDGE_STATE_NAME);
+	int auid = doc->FindObjectUserData(SG_PRODUCT, SG_PLUGIN, SG_AUTHOR_NORMALS_NAME);
 	float cosT = cosf(angleDeg * 3.14159265f / 180.0f);
 	const float cos2 = cosf(2.0f * 3.14159265f / 180.0f);
 	long long total = 0, bad = 0;
 	for (int oi = 0; oi < doc->GetObjectCount(); ++oi){
 		MQObject obj = doc->GetObject(oi);
 		if (obj == NULL || obj->GetFaceCount() <= 0) continue;
+		if (ObjectHasAuthorMarker(obj, auid) || !ObjectHasSGMaskData(obj, uid)) continue;
 		ObjInfo info;
 		AnalyzeObject(obj, uid, info, edgeUid);
-		std::vector<MQPoint> corners = ComputeCornerNormals(info, mode, cosT);
+		std::vector<MQPoint> corners = ComputeCornerNormals(info, mode, cosT, weightMode);
 		size_t idx = 0;
 		int nf = (int)info.fverts.size();
 		for (int fi = 0; fi < nf; ++fi){
@@ -2144,15 +2262,17 @@ void SmoothingGroupPlugin::OnDraw(MQDocument doc, MQScene scene, int width, int 
 	if (m_PreviewMode == -1 && !m_AutoAdoptChecked && doc != NULL && doc->GetObjectCount() > 0){
 		m_AutoAdoptChecked = true;
 		if (DocumentHasSGMasks(doc)){
-			if (DocumentHasAuthorNormals(doc)){
-				SGLog("auto-adopt skipped: SG masks present but fixed normals are authored (imported)");
-			}else if (!DocumentHasFixedNormals(doc) || FixedNormalsMatchPreview(doc, SG_NORMAL_SG, m_Angle)){
+			std::vector<char> autoObjs; int eligible = 0, authored = 0, nomask = 0;
+			BuildAutoObjectFilter(doc, autoObjs, eligible, authored, nomask);
+			if (eligible == 0){
+				SGLog("auto-adopt skipped: no eligible mask objects (authored=%d nomask=%d)", authored, nomask);
+			}else if (!DocumentHasFixedNormals(doc) || FixedNormalsMatchPreview(doc, SG_NORMAL_SG, m_Angle, m_WeightMode)){
 				m_PreviewMode = SG_NORMAL_SG;
 				m_PreviewAutoAdopted = true;
 				m_PreviewDirty = true;
 				m_PreviewAllObjects = true;
 				m_PreviewObjectUID = 0;
-				SGLog("auto-adopt SG preview (fixed=%d)", DocumentHasFixedNormals(doc) ? 1 : 0);
+				SGLog("auto-adopt SG preview per-object (eligible=%d authored=%d nomask=%d fixed=%d)", eligible, authored, nomask, DocumentHasFixedNormals(doc) ? 1 : 0);
 			}else{
 				SGLog("auto-adopt skipped: fixed normals differ from current SG preview");
 			}
